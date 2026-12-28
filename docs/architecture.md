@@ -2,6 +2,8 @@
 
 This document explains how LanMigrate is put together, why it is built this way, and where its limits are. For the wire-level details see [protocol.md](protocol.md); for the threat model see [security-model.md](security-model.md).
 
+LanMigrate is designed so that **the whole migration can be assisted by AI agents on both computers that talk and interact with each other**: the destination agent sends requests, waits and uploads; the source agent curates the catalog, replies and reviews the inbox; the human operator approves decisions, enters secrets and accepts the result. Nothing in the architecture requires a human to relay messages between the two machines — the LAN channel is the shared workspace.
+
 ## Design goals
 
 | Goal | How LanMigrate meets it |
@@ -13,6 +15,7 @@ This document explains how LanMigrate is put together, why it is built this way,
 | **Low friction on a fresh PC** | `python -m lanmigrate` runs from the checkout; a single `LMG1-...` code configures the destination; UDP discovery removes manual URL lookup when broadcast works. |
 | **Safe defaults** | Token on every API call, credential-like filenames refused unless overridden, secrets expected inside AES-256 archives, no deletion of source files. |
 | **Human in the loop** | Request/reply queue for decisions and manual steps; the tool never executes messages. |
+| **Agent-assisted on both ends** | One AI agent can work on each computer. They interact directly through the request/reply queue, the catalog and the inbox over the LAN, without a shared shell or clipboard; see [agent-workflow.md](agent-workflow.md). |
 
 ## Non-goals
 

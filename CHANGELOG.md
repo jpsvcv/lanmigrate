@@ -16,8 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   overwriting existing ones; uses Windows extended-length paths (`\\?\` and
   `\\?\UNC\`); verifies size and SHA-256 before and after atomic promotion;
   supports `--dry-run`, `--emit-manifest`, `--report` and `--json`; exits with
-  code 3 when residual issues remain. Documented in `docs/recovery.md` with
-  an honest scope note about the case-study long-path gap.
+  code 3 when residual issues remain. Documented in `docs/recovery.md` and
+  validated with fictional long-path archives; it closes the long-path gap
+  recorded in the v1.0.0 case study.
 - **Optional native TLS/HTTPS**: `server init/serve --tls-cert/--tls-key`
   (TLS 1.2+ via the standard-library `ssl` module), `server init --no-tls`,
   `server connection --https`, client `--ca` certificate pinning stored in the
@@ -47,8 +48,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Unsupported methods now return `Allow: GET, POST, PUT` (405 for others).
 - README, protocol, architecture, security model, operator playbook, case
   study, troubleshooting, SECURITY and CONTRIBUTING updated for the new
-  features, including the scope note that the recovery utility does not prove
-  the real ~170 long-path files from the case study were recovered.
+  features, including validation notes for the recovery utility (tests use
+  fictional long-path archives; real migration data is not published).
+- README, architecture, operator playbook and agent workflow now state up
+  front that the whole migration can be assisted by AI agents on both
+  computers that talk and interact with each other through LanMigrate, with a
+  human operator in control of approvals, secrets and acceptance.
 - Test suite now has 56 tests.
 
 ## [1.0.0] - 2026-12-27

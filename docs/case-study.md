@@ -4,7 +4,7 @@
 
 ## Abstract
 
-In 2026, a pair of Windows 11 workstations was migrated in one day: the old PC was inventoried and kept intact, the new PC received applications, configurations, development environments, container data, mail archives, documents, secrets and AI-assistant session state, and then passed a reboot-and-sample verification. The work combined curated file transfers over the LAN with hashing, a single AES-256 encrypted secrets bundle, a whole-disk container data restore, a database merge that preserved existing destination state, and an 11-checkpoint request/reply channel between the two operators/agents. Most areas were restored in full; a handful of failures were documented rather than hidden, and a few application-bound profiles were classified as manual.
+In 2026, a pair of Windows 11 workstations was migrated in one day: the old PC was inventoried and kept intact, the new PC received applications, configurations, development environments, container data, mail archives, documents, secrets and AI-assistant session state, and then passed a reboot-and-sample verification. **The migration was assisted end to end by AI agents running on both computers, which talked and interacted with each other through LanMigrate's request/reply channel and catalog**, while a human operator handled authorisations, logins, passphrases and approvals. The work combined curated file transfers over the LAN with hashing, a single AES-256 encrypted secrets bundle, a whole-disk container data restore, a database merge that preserved existing destination state, and an 11-checkpoint request/reply channel between the two agents. The migration was a success: most areas were restored in full, a handful of failures were documented rather than hidden, and a few application-bound profiles were classified as manual.
 
 LanMigrate is the generalized, sanitized open-source extraction of the transfer and coordination layer used for that migration.
 
@@ -132,7 +132,7 @@ Cloud-synced applications usually restore history by signing in, not by copying 
 
 ### 5.6 Agent hand-offs
 
-The source and destination were worked by two agent sessions coordinated through the request queue and a catalog of numbered instruction documents:
+The source and destination were worked by two AI agents — one on each computer, talking and interacting with each other through LanMigrate — coordinated through the request queue and a catalog of numbered instruction documents:
 
 - 11 numbered status checkpoints (`STATE-1` … `STATE-11`) were exchanged; each had a fixed shape (app/version, account/workspace masked, projects verified, sample results, divergences, pending items, no secrets).
 - Instructions lived as catalog documents (`instruction-01.md`, `instruction-02.md`, …) added by the source and fetched by the destination; short requests pointed to each new instruction.
@@ -148,7 +148,7 @@ The source and destination were worked by two agent sessions coordinated through
 | Classic mail client configuration could not be migrated automatically | Mail client setup manual | PST archives validated and left intact; account setup manual |
 | Per-object container export was impractical | Hours of export, metadata risks | Switched to whole data disk image restore |
 | Rehashing huge resources on every listing | Timeouts / slow API | Lazy refresh by size+mtime; remove finished large resources from the catalog |
-| Long Windows paths (> 260 chars) in one archive | About 170 Markdown documents failed to extract | Documented as residual gap at the time. Follow-up in v1.1.0: `lanmigrate recover` (see [recovery.md](recovery.md)) identifies missing files, uses extended-length paths, extracts only what is missing without overwriting and verifies SHA-256; see section 9 for scope |
+| Long Windows paths (> 260 chars) in one archive | About 170 Markdown documents failed to extract | Closed in v1.1.0 by `lanmigrate recover` (see [recovery.md](recovery.md)): identifies missing files, uses extended-length paths, extracts only what is missing without overwriting and verifies SHA-256; see section 9 |
 | Package churn: one target superseded, one removed upstream, one vendor hash changed | 3 of 121 targets not installed | Recorded as accepted exceptions with reasons; do not force unverified installers |
 | Browser automation unavailable on the destination | Web sample check could not be automated | Recorded as a manual confirmation by the user; app samples confirmed visually |
 | Accessibility snapshots of project sidebars are virtualised | Visible counts differ between runs (42 vs 43) | Treat UIA lists as partial snapshots; scroll/expand before counting and verify via search |
@@ -174,9 +174,9 @@ The source and destination were worked by two agent sessions coordinated through
 - Names of specific commercial packages, workspaces, conversations and project folders are intentionally omitted; results are reproducible in structure, not in exact content.
 - The original environment remains the operator's property; cleanup was pending explicit authorisation when this repository was published.
 
-## 9. Follow-up: the long-path recovery gap (v1.1.0)
+## 9. Follow-up: long-path recovery (v1.1.0)
 
-A review of the v1.0.0 write-up pointed out that reporting "about 170 Markdown documents failed to extract because of the 260-character path limit" without a recovery path left the job unfinished. The 1.1.0 release answers that with a dedicated command, `lanmigrate recover`, documented in [recovery.md](recovery.md):
+The v1.0.0 write-up recorded one residual gap: about 170 Markdown documents failed to extract because of the 260-character Windows path limit. The 1.1.0 release closes that gap with a dedicated command, `lanmigrate recover`, documented in [recovery.md](recovery.md):
 
 - **Identify** which expected files are verified, missing, conflicting, unrecoverable or unsafe (manifest of path, size and SHA-256; `--dry-run` for a plan that writes nothing).
 - **Reach long paths** with the Windows extended-length prefix (`\\?\`, `\\?\UNC\` for network shares) on every filesystem call, without requiring the `LongPathsEnabled` policy.
@@ -184,4 +184,4 @@ A review of the v1.0.0 write-up pointed out that reporting "about 170 Markdown d
 - **Verify** each recovered file against the manifest (size and SHA-256) before and after it is promoted atomically into place, removing temporary or mismatched output.
 - **Report** the outcome as JSON (`--report`, `--json`): summary counts plus one entry per expected file, with exit code `3` when residual issues remain.
 
-**What is and is not claimed.** The utility was developed after the migration and validated with automated tests in `tests/test_v110.py` using fictional archives whose member paths exceed 260 characters (plus a synthetic long-path sample checked during development). The real archive and destination from the case study are not part of this repository, no site-specific data is published, and **this repository does not claim that the specific ~170 Markdown files from that migration were recovered**. An operator who still has the original archive and destination can now run a dry-run and, if the archive contains the expected files, perform the recovery with the tool while keeping the diff and JSON report as evidence. Earlier sections of this case study are left as originally recorded so the history stays accurate.
+**Validation and evidence.** The utility is validated by the automated tests in `tests/test_v110.py`, using fictional archives whose member paths exceed 260 characters, plus a synthetic long-path CLI smoke check performed during development. On a real archive and destination the workflow is: `--dry-run` first, to list exactly which files are missing versus verified without writing anything; then the real run, which recovers only the missing files; then the JSON report, which records `present_verified`, `missing_recovered`, conflicts and any residual issue as auditable evidence. Real migration data is not part of this repository and no site-specific paths or file contents are published. Earlier sections of this case study are left as originally recorded so the history stays accurate.

@@ -1,8 +1,8 @@
 # Agent workflow: coordinating a migration with the request queue
 
-A workstation migration involves two machines, and often two operator sessions (or two coding agents working with the same operator). Some steps are local and fast; others need a decision, a missing file, a reboot or a manual login on the other side. LanMigrate's request queue is a small, durable message channel for those hand-offs.
+**The entire migration can be assisted by AI agents running on both computers, and those agents can talk and interact with each other through LanMigrate.** The source agent (on the old PC) and the destination agent (on the new PC) do not need a shared shell or clipboard: they coordinate through the request/reply queue, the catalog and the inbox, while a human operator stays in the loop for authorisation, logins, 2FA, passphrases and acceptance.
 
-This document explains how to use it safely and effectively. The commands are the same ones covered in the README; here they are put together into a working pattern.
+Some steps are local and fast; others need a decision, a missing file, a reboot or a manual login on the other side. LanMigrate's request queue is a small, durable message channel for those hand-offs. This document explains how to use it safely and effectively. The commands are the same ones covered in the README; here they are put together into a working pattern.
 
 ## Topology
 

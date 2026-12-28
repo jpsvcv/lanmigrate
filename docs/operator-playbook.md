@@ -1,6 +1,8 @@
 # Operator playbook
 
-A phase-by-phase runbook for migrating a Windows workstation with LanMigrate. It is distilled from a real two-machine migration and deliberately keeps the human in control of decisions, logins and cleanup.
+A phase-by-phase runbook for migrating a Windows workstation with LanMigrate. It is distilled from a real, successful two-machine migration and deliberately keeps the human in control of decisions, logins and cleanup.
+
+**AI agents can assist the whole migration from both computers.** Put a coding agent on the source and another on the destination; they talk and interact with each other through LanMigrate (request/reply queue for decisions and checkpoints, catalog for files and instructions, inbox for files sent back), and each one runs the phases below on its own machine. The human operator authorises scope, approves destructive steps, enters logins/2FA and passphrases, and accepts the destination. Any role can also be performed by a person; the human-in-the-loop rules do not change.
 
 The examples use the fictional placeholders from the README:
 
@@ -31,11 +33,11 @@ Adapt paths, addresses and labels to your environment. **Never put real credenti
 | Role | Responsibilities |
 |---|---|
 | **Operator (you)** | Authorises scope, approves destructive steps, enters logins/2FA and passphrases, accepts the destination |
-| **Source agent / helper** | Runs catalog, server and restore commands on the source; answers requests |
-| **Destination agent / helper** | Runs client commands, installs and restores, runs checks, reports checkpoints |
-| **Destination agent (automation)** | Optional coding agent that executes the playbook with the operator; uses the request queue to ask the source side |
+| **Source AI agent** | Coding agent on the old PC: runs catalog, server and restore commands on the source; answers requests; lists uploads with `server inbox` |
+| **Destination AI agent** | Coding agent on the new PC: runs client commands, installs and restores, runs checks, uploads files/checkpoints with `client upload`, reports status |
+| **Human helper (optional)** | A person may perform either agent role; the operator still approves actions and types secrets |
 
-A single person can hold several roles; the important part is that approvals and secrets come from the human.
+The two AI agents talk and interact with each other through LanMigrate: the destination agent asks questions and waits for replies (`client request` / `client await` / `client watch`), the source agent answers (`server requests` / `server reply`), the source agent publishes instructions and files in the catalog (`server add` → `client get`), and the destination agent can send files back (`client upload` → `server inbox`). A single person can hold several roles; the important part is that approvals and secrets come from the human.
 
 ---
 

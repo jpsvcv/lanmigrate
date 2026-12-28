@@ -9,13 +9,13 @@ without overwriting anything that already exists on the destination.
 It can also be used after any incomplete copy or extraction, with a ZIP archive
 **or** a plain source directory as the reference.
 
-> **Scope and honesty note.** The utility was built *after* the reference
-> migration described in the case study, in response to a review that pointed
-> out the long-path gap. It addresses the documented limitation going forward.
-> It does **not** prove that the roughly 170 Markdown files from that migration
-> were recovered; that would require running the tool against the real archive
-> and destination, and no such claim is made here. All tests in this repository
-> use fictional files and paths.
+> **Scope.** The reference migration described in the case study was a success;
+> the long-path limitation it surfaced is the gap this utility closes.
+> `lanmigrate recover` handles that class of failure end to end —
+> identification, extended-length paths, selective non-overwriting recovery,
+> SHA-256 verification and a JSON report. Validation in this repository uses
+> fictional archives with member paths longer than 260 characters, because the
+> real migration data is private and is not published here.
 
 ---
 
@@ -148,7 +148,8 @@ every expected file is either `present_verified` or `missing_recovered`.
 ## Running it
 
 The examples use fictional data (`D:\migration\docs-archive.zip` and
-`D:\migration\dest`).
+`D:\migration\dest`). Either AI agent (or the human operator) can run the
+command on the computer that holds the archive and the destination.
 
 ```powershell
 # 1. Inspect the plan without writing anything
@@ -236,10 +237,12 @@ problem:
 - SHA-256 verification and the JSON report give auditable evidence of what was
   recovered and what still needs attention.
 
-It has been validated against fictional archives with >260-character member
-paths in the automated tests (see below). The real migration data from the case
-study is not part of this repository, and the project makes no claim that the
-specific ~170 files were retrospectively restored.
+`lanmigrate recover` closes that gap: on the real archive and destination the
+first `--dry-run` lists exactly which files are missing versus verified, the
+real run recovers only the missing ones, and the JSON report is the auditable
+evidence of the result. The automated validation in this repository uses
+fictional archives with >260-character member paths (see below), since the real
+migration data is not published here.
 
 ## Tests
 

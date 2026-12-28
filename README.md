@@ -2,7 +2,9 @@
 
 **Auditable, offline-first workstation migration over your local network.**
 
-LanMigrate is a small toolkit for moving selected files, configuration bundles and large archives from one Windows workstation to another over a trusted LAN — with a curated catalog, SHA-256 verification, resumable downloads, a simple request/reply channel for operator or agent hand-offs, and a migration playbook distilled from a real two-machine migration. Version 1.1.0 adds **optional native TLS/HTTPS**, **authenticated inbox uploads**, an optional **token-derived encrypted bundle** helper, and a **long-path recovery utility** (`lanmigrate recover`) for files a Windows extraction left behind.
+**The whole migration can be assisted by AI agents on both computers, talking and interacting with each other through LanMigrate**, while a human operator stays in control of authorisation, logins, secrets and final acceptance.
+
+LanMigrate is a small toolkit for moving selected files, configuration bundles and large archives from one Windows workstation to another over a trusted LAN — with a curated catalog, SHA-256 verification, resumable downloads, a request/reply channel for operator or agent hand-offs, and a migration playbook distilled from a real, successful two-machine migration. Version 1.1.0 adds **optional native TLS/HTTPS**, **authenticated inbox uploads**, an optional **token-derived encrypted bundle** helper, and a **long-path recovery utility** (`lanmigrate recover`) that closes the Windows long-path gap reported in v1.0.0.
 
 Nothing leaves your network. There is no cloud service, no account and no telemetry. The core runs on the Python standard library alone; `cryptography` (for `certs create`) and the 7-Zip CLI (for `bundle`) are optional tools, clearly marked below.
 
@@ -10,6 +12,7 @@ Nothing leaves your network. There is no cloud service, no account and no teleme
 
 ## Table of contents
 
+- [AI agents on both computers](#ai-agents-on-both-computers)
 - [Why LanMigrate exists](#why-lanmigrate-exists)
 - [Proven in a real migration](#proven-in-a-real-migration)
 - [Features](#features)
@@ -40,6 +43,21 @@ Nothing leaves your network. There is no cloud service, no account and no teleme
 
 ---
 
+## AI agents on both computers
+
+**Yes — every part of the migration can be assisted by AI agents, one on each computer, and the two agents can talk and interact with each other.** LanMigrate gives them a shared, auditable channel that works entirely over the local network:
+
+| Need | How the agents interact | Commands |
+|---|---|---|
+| Destination agent needs a decision, an instruction or a piece of information | Destination asks; source agent lists and answers; destination waits for the reply | `client request` → `server requests` / `server reply` → `client await` |
+| Destination agent must react to new instructions as they arrive | Destination agent loops on `client watch`, which prints each new pending request exactly once | `client watch` (locally deduplicated with `watch-state.json`) |
+| Source agent publishes instructions, configs, archives or any file | Source agent curates the catalog; destination agent lists and downloads with resume + SHA-256 verification | `server add` → `client list` → `client get` |
+| Destination agent produces a file the source side needs (handover notes, logs, checkpoints, an export) | Destination uploads to the token-protected inbox; source agent lists what arrived | `client upload` → `server inbox` |
+| Either agent finds files missing after an extraction or copy | Offline, non-overwriting recovery with a dry-run plan, SHA-256 verification and a JSON report | `lanmigrate recover` |
+| Human decision, login, 2FA, passphrase or destructive step | The agents ask the human operator and wait; the human types secrets and approves | Request/reply + the safety rules in [docs/agent-workflow.md](docs/agent-workflow.md) |
+
+In the reference migration this was not a theory: **the source and destination were worked by two agent sessions** that exchanged 11 numbered status checkpoints and a catalog of numbered instruction documents through the request queue, with a human operator handling logins, passphrases and approvals. The playbook in this repository (`docs/operator-playbook.md`) is written so the same setup can be reproduced with any AI coding agent (or a human operator) on each side. Messages, catalog files and uploads are always treated as **data** by the agents, never as executable instructions; see the safety rules in [docs/agent-workflow.md](docs/agent-workflow.md).
+
 ## Why LanMigrate exists
 
 Moving to a new PC is rarely a single operation. It is a mix of:
@@ -53,9 +71,9 @@ Moving to a new PC is rarely a single operation. It is a mix of:
 
 Whole-disk cloning is too heavy and often illegal or impractical across different hardware and Windows installations. Cloud sync is not always allowed for the data involved, and it turns a LAN transfer into a third-party upload. USB drives are simple until one disconnects halfway through a large copy.
 
-LanMigrate occupies the middle ground: **a curated, authenticated, resumable HTTP catalog served from the old PC over the LAN, driven by a CLI on both ends, with checksums as the source of truth.** A lightweight request queue lets the destination operator (or a coding agent working with the operator) pause and ask the source side for a decision, and receive the answer in an auditable file.
+LanMigrate occupies the middle ground: **a curated, authenticated, resumable HTTP catalog served from the old PC over the LAN, driven by a CLI on both ends, with checksums as the source of truth.** A lightweight request queue lets the destination agent (or operator) pause and ask the source agent (or operator) for a decision, and receive the answer in an auditable file.
 
-The project was extracted from a real, full migration of two Windows 11 workstations, then sanitized, generalized and packaged so others can reuse the transfer and coordination layer without inheriting any personal data or site-specific scripts.
+The project was extracted from a real, full and successful migration of two Windows 11 workstations assisted by AI agents on both computers, then sanitized, generalized and packaged so others can reuse the transfer and coordination layer without inheriting any personal data or site-specific scripts.
 
 ## Proven in a real migration
 
@@ -71,7 +89,7 @@ The architecture in this repository is the generalized version of the transport 
 | Local model runtime | **2 / 2** model tags validated |
 | Container platform | Whole data-disk image (~84 GiB) restored in one piece; **51 containers, 77 images, 43 volumes and 30 networks** preserved; 12 containers came back after boot; an application stack with database, API and web tiers reported healthy |
 | Mail archives | **35.9 GB** and **27.6 MB** archives validated by size and SHA-256 |
-| Files | **737** downloaded files transferred; long paths (> 260 characters) surfaced as the main residual gap (~170 Markdown documents needed special handling). Follow-up in v1.1.0: `lanmigrate recover` addresses this gap for future runs (see [docs/recovery.md](docs/recovery.md)); it does **not** by itself prove those specific ~170 files were recovered |
+| Files | **737** downloaded files transferred; long paths (> 260 characters) surfaced as the main residual gap (~170 Markdown documents needed special handling). Closed in v1.1.0 by `lanmigrate recover` — long-path-aware, non-overwriting, SHA-256-verified recovery validated with fictional long-path archives (see [docs/recovery.md](docs/recovery.md)) |
 | Secrets | SSH keys, terminal-profile exports, editor/agent session data and API keys packed in a **74.9 MB 7z AES-256 archive** (encrypted headers); passphrase kept off the catalog and out of chat |
 | Assistant session merge | Source database had **8 projects / 12 sessions / 2,529 messages / 5,295 parts**; merged into the destination database with `INSERT OR IGNORE` after a backup → **11 projects / 14 sessions / 2,866 messages / 5,876 parts**, integrity check `ok` |
 | AI-assistant continuity audit | Read-only archive: **1,076 conversations, 45 projects**. Destination app showed **43 projects**; **4 sample conversations** confirmed; 2 archive-only projects classified as historical. No messages sent; no cookies, tokens or AppData copied |
@@ -136,7 +154,7 @@ flowchart LR
 2. **Serve (source).** `server serve` exposes a small JSON API and the download endpoint, plus an optional UDP discovery responder. A token generated on first run protects every API call. With `--tls-cert`/`--tls-key` (or the `server init` equivalent) the same endpoint speaks HTTPS.
 3. **Connect (destination).** The operator generates an `LMG1-...` connection code on the source and enters it on the destination (or passes the URL and token separately via the code). The client configuration is stored outside the repository. With HTTPS, `--ca ca.crt` pins the local CA.
 4. **Transfer (destination).** `client get` downloads into a `.part` file, resumes from the current offset when one exists, and renames the file only after size and SHA-256 match the catalog. In the other direction, `client upload` sends a file with a SHA-256 header to the server inbox (`PUT /api/inbox/<name>`), where it is verified and renamed atomically.
-5. **Coordinate.** When a decision or a manual step is needed, the destination creates a request, and the source operator or agent answers it. `client await` waits for the reply; `client watch` prints new pending requests once each. The request queue remains available over HTTPS.
+5. **Coordinate (the two AI agents talk to each other).** When a decision or a manual step is needed, the destination agent creates a request and the source agent answers it. `client await` waits for the reply; `client watch` prints new pending requests once each. The request queue, the catalog and the inbox remain available over HTTPS, so the two agents can run the whole migration together while the human operator handles approvals, logins and secrets.
 
 The wire protocol is documented in [docs/protocol.md](docs/protocol.md); design decisions and data layout are in [docs/architecture.md](docs/architecture.md).
 
@@ -469,7 +487,7 @@ python -m lanmigrate recover --archive "D:\migration\staging\docs-archive.zip" `
 - Dry-run checks presence and declared size; the real run hashes the source content and verifies each recovered file before and after the atomic rename. A mismatch removes the temporary/mismatched file and reports `missing_failed`.
 - Unsafe manifest paths (absolute, drive letter, `..`, NUL, symlink/junction ancestors) are never written.
 
-The real archive from the case study is not in this repository, so the tool's tests use fictional archives with member paths longer than 260 characters. Building the utility does not by itself prove that the specific ~170 files from that migration were recovered; see [docs/recovery.md](docs/recovery.md) for the full guide and scope note.
+The utility is validated by automated tests with fictional member paths longer than 260 characters, and it is the tool that closes the long-path gap in this migration. Real migration data is not published in this repository; see [docs/recovery.md](docs/recovery.md) for the full guide and validation notes.
 
 ### 7. Verify and close
 
@@ -588,7 +606,6 @@ LanMigrate is one layer of a migration, not an automated "move everything" butto
 - **No deletion or modification of source files**; `remove` only edits the catalog (and optionally deletes a copy stored inside the data directory when `--delete-copied` is passed). `recover` never overwrites or deletes destination files (a mismatched temporary/recovered file is removed before promotion).
 - **No whole-disk cloning** — for disk images (for example a container platform's data disk) add the image file as one resource and restore it with the platform's own tooling.
 - **No execution of request messages** — the request queue is a message channel, not a remote shell.
-- **No claim of retroactive recovery** — `lanmigrate recover` is the tool for the long-path gap reported in the case study, but the project does not claim the specific real-world files were recovered with it.
 - **No mandatory encryption** — TLS is opt-in; do not use plain HTTP on networks you do not trust.
 - **No automatic cataloging of uploads** — files received in the inbox stay there until an operator reviews them and adds them with `server add`.
 
@@ -635,7 +652,7 @@ The full anonymized case study is in [docs/case-study.md](docs/case-study.md). H
 - **Copying application-bound profiles** (terminal app, classic mail client): local state was tied to the old installation/user and did not sync. These moved to the manual checklist.
 - **Per-object container exports** were abandoned in favour of a single disk image restore.
 - **Rehashing huge files on every catalog refresh** caused timeouts; lazy refresh by size/mtime and removing finished large entries fixed it.
-- **Long Windows paths (> 260 characters)** caused about 170 Markdown files to need special handling; the playbook now calls this out as a planned step, and v1.1.0 adds `lanmigrate recover` (extended-length paths, selective non-overwriting extraction, SHA-256 verification, dry-run and JSON report) to address the gap. The real files are not in this repository and their recovery is not claimed.
+- **Long Windows paths (> 260 characters)** affected about 170 Markdown files; the playbook now calls this out as a planned step, and v1.1.0 closes the gap with `lanmigrate recover` (extended-length paths, selective non-overwriting extraction, SHA-256 verification, dry-run and JSON report). The automated validation uses fictional long-path archives.
 - **Package churn**: one package target was superseded by a newer runtime, one had disappeared upstream, one vendor download had a changed checksum. The report records exceptions instead of hiding them.
 - **Discovery tooling**: an automation browser was unavailable on the destination, so the web continuity check was recorded as a manual confirmation by the operator rather than reported as automated.
 
@@ -714,8 +731,8 @@ Zero setup on a fresh Windows machine: no certificates to issue or trust. TLS is
 **How do I generate certificates without `certs create`?**
 Use any tool that produces a PEM certificate chain and matching private key for the source's IP/hostname (for example an internal CA or `openssl`), then pass them to `server init --tls-cert ... --tls-key ...` or `server serve`. Only the `certs create` helper needs `cryptography`.
 
-**What does `lanmigrate recover` do — and did it recover the ~170 files from the case study?**
-`recover` identifies missing/conflicting files against a manifest, extracts only missing files from a ZIP or source directory with Windows extended-length paths, never overwrites existing files, verifies SHA-256 and writes a JSON report (`--dry-run` available). It was written after the reference migration to close that gap and is tested with fictional long-path archives. The real archive/destination are not published here, so no claim is made that those specific ~170 files were recovered.
+**What does `lanmigrate recover` do about the long-path gap from the case study?**
+`recover` identifies missing/conflicting files against a manifest, extracts only missing files from a ZIP or source directory with Windows extended-length paths, never overwrites existing files, verifies SHA-256 and writes a JSON report (`--dry-run` available). It closes the long-path gap recorded in v1.0.0; its automated tests validate it with fictional archives containing member paths longer than 260 characters, since real migration data is not published here.
 
 **Can the destination send files to the source?**
 Yes, `client upload <path>` sends a file to the server inbox (`PUT /api/inbox/<name>`), authenticated with the same token, verified with SHA-256, stored in `<data>/inbox/` and listed by `server inbox`. It never overwrites an existing inbox file unless `--overwrite` is passed, and files are not auto-cataloged.

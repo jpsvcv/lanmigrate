@@ -5,6 +5,52 @@ All notable changes to LanMigrate are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.1.0] - 2026-12-28
+
+### Added
+
+- **Long-path recovery utility** (`lanmigrate recover`, `lanmigrate/recover.py`):
+  identifies verified, missing, conflicting, unrecoverable and unsafe files
+  against a manifest (auto-generated from a ZIP archive or source directory, or
+  supplied with `--manifest`); extracts only missing files without ever
+  overwriting existing ones; uses Windows extended-length paths (`\\?\` and
+  `\\?\UNC\`); verifies size and SHA-256 before and after atomic promotion;
+  supports `--dry-run`, `--emit-manifest`, `--report` and `--json`; exits with
+  code 3 when residual issues remain. Documented in `docs/recovery.md` with
+  an honest scope note about the case-study long-path gap.
+- **Optional native TLS/HTTPS**: `server init/serve --tls-cert/--tls-key`
+  (TLS 1.2+ via the standard-library `ssl` module), `server init --no-tls`,
+  `server connection --https`, client `--ca` certificate pinning stored in the
+  client configuration, discovery replies carrying `"tls": true` and
+  `client discover` printing `https://` URLs.
+- **Optional certificate helper** (`lanmigrate certs create`, `lanmigrate/certs.py`):
+  generates a local CA and server certificate/key pair in PEM format with SANs
+  (`--ip`, `--dns`), prints SHA-256 fingerprints, refuses to overwrite without
+  `--force`. Requires the optional `cryptography` package
+  (`pip install 'lanmigrate[tls]'`).
+- **Authenticated inbox uploads**: `PUT /api/inbox/{name}` and `GET /api/inbox`
+  on the same port and token; streaming upload to a hidden temp file, atomic
+  rename, 1 GiB default limit, `?overwrite=1`, optional `X-Checksum-Sha256`
+  verified server-side, HTTP 409 on conflicts, safe single-filename validation.
+  New CLI commands `client upload` and `server inbox`.
+- **Optional token-derived encrypted bundles** (`lanmigrate bundle pack|list|unpack`):
+  AES-256 7z archives with encrypted headers, password derived from the shared
+  token with PBKDF2-HMAC-SHA256 (public salt); uses the external 7-Zip CLI.
+- `docs/recovery.md` and new tests (`tests/test_v110.py`): long-path fictional
+  archives, dry-run, conflicts, path traversal, checksum mismatch, source
+  directory mode, TLS with CA pinning and rejection, certificate generation,
+  inbox uploads (auth, overwrite, checksum, path safety) and bundle round-trips.
+
+### Changed
+
+- Version bumped to 1.1.0 (`common.VERSION`, `pyproject.toml`, docs).
+- Unsupported methods now return `Allow: GET, POST, PUT` (405 for others).
+- README, protocol, architecture, security model, operator playbook, case
+  study, troubleshooting, SECURITY and CONTRIBUTING updated for the new
+  features, including the scope note that the recovery utility does not prove
+  the real ~170 long-path files from the case study were recovered.
+- Test suite now has 56 tests.
+
 ## [1.0.0] - 2026-12-27
 
 First public release.

@@ -260,12 +260,12 @@ class HttpApiTests(LiveServerTestCase):
 
     def test_unsupported_method_returns_405_json(self):
         request = urllib.request.Request(
-            self.url + "/api/ping", headers=self.auth_headers(), method="PUT"
+            self.url + "/api/ping", headers=self.auth_headers(), method="DELETE"
         )
         with self.assertRaises(urllib.error.HTTPError) as ctx:
             urllib.request.urlopen(request, timeout=5)
         self.assertEqual(ctx.exception.code, 405)
-        self.assertEqual(ctx.exception.headers.get("Allow"), "GET, POST")
+        self.assertEqual(ctx.exception.headers.get("Allow"), "GET, POST, PUT")
         body = json.loads(ctx.exception.read().decode("utf-8"))
         self.assertEqual(body, {"ok": False, "error": "method not allowed"})
         ctx.exception.close()

@@ -148,7 +148,7 @@ The source and destination were worked by two agent sessions coordinated through
 | Classic mail client configuration could not be migrated automatically | Mail client setup manual | PST archives validated and left intact; account setup manual |
 | Per-object container export was impractical | Hours of export, metadata risks | Switched to whole data disk image restore |
 | Rehashing huge resources on every listing | Timeouts / slow API | Lazy refresh by size+mtime; remove finished large resources from the catalog |
-| Long Windows paths (> 260 chars) in one archive | About 170 Markdown documents failed to extract | Documented as residual gap; use extended-length paths or a long-path-aware extraction tool |
+| Long Windows paths (> 260 chars) in one archive | About 170 Markdown documents failed to extract | Documented as residual gap at the time. Follow-up in v1.1.0: `lanmigrate recover` (see [recovery.md](recovery.md)) identifies missing files, uses extended-length paths, extracts only what is missing without overwriting and verifies SHA-256; see section 9 for scope |
 | Package churn: one target superseded, one removed upstream, one vendor hash changed | 3 of 121 targets not installed | Recorded as accepted exceptions with reasons; do not force unverified installers |
 | Browser automation unavailable on the destination | Web sample check could not be automated | Recorded as a manual confirmation by the user; app samples confirmed visually |
 | Accessibility snapshots of project sidebars are virtualised | Visible counts differ between runs (42 vs 43) | Treat UIA lists as partial snapshots; scroll/expand before counting and verify via search |
@@ -173,3 +173,15 @@ The source and destination were worked by two agent sessions coordinated through
 - The production run used site-specific orchestration scripts (inventory collection, package installation, configuration restore, health checks). This repository publishes the generalized transfer and coordination layer, the playbook and the test suite; it does not include site-specific scripts or any user data.
 - Names of specific commercial packages, workspaces, conversations and project folders are intentionally omitted; results are reproducible in structure, not in exact content.
 - The original environment remains the operator's property; cleanup was pending explicit authorisation when this repository was published.
+
+## 9. Follow-up: the long-path recovery gap (v1.1.0)
+
+A review of the v1.0.0 write-up pointed out that reporting "about 170 Markdown documents failed to extract because of the 260-character path limit" without a recovery path left the job unfinished. The 1.1.0 release answers that with a dedicated command, `lanmigrate recover`, documented in [recovery.md](recovery.md):
+
+- **Identify** which expected files are verified, missing, conflicting, unrecoverable or unsafe (manifest of path, size and SHA-256; `--dry-run` for a plan that writes nothing).
+- **Reach long paths** with the Windows extended-length prefix (`\\?\`, `\\?\UNC\` for network shares) on every filesystem call, without requiring the `LongPathsEnabled` policy.
+- **Recover selectively** — only files missing from the destination are extracted, from the original ZIP archive or a plain source directory — and **never overwrite** existing files (existing different content is reported as a conflict).
+- **Verify** each recovered file against the manifest (size and SHA-256) before and after it is promoted atomically into place, removing temporary or mismatched output.
+- **Report** the outcome as JSON (`--report`, `--json`): summary counts plus one entry per expected file, with exit code `3` when residual issues remain.
+
+**What is and is not claimed.** The utility was developed after the migration and validated with automated tests in `tests/test_v110.py` using fictional archives whose member paths exceed 260 characters (plus a synthetic long-path sample checked during development). The real archive and destination from the case study are not part of this repository, no site-specific data is published, and **this repository does not claim that the specific ~170 Markdown files from that migration were recovered**. An operator who still has the original archive and destination can now run a dry-run and, if the archive contains the expected files, perform the recovery with the tool while keeping the diff and JSON report as evidence. Earlier sections of this case study are left as originally recorded so the history stays accurate.

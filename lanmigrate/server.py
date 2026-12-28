@@ -1,6 +1,7 @@
 """Source-host server: curated catalog, HTTP API, request queue, UDP discovery."""
 from __future__ import annotations
 
+import hashlib
 import hmac
 import json
 import os
@@ -23,6 +24,7 @@ from .common import (
     DOWNLOAD_CHUNK,
     MAX_BODY_BYTES,
     MAX_MESSAGE_BYTES,
+    MAX_UPLOAD_BYTES,
     REQUEST_ID_RE,
     RESOURCE_ID_RE,
     SERVICE,
@@ -31,6 +33,7 @@ from .common import (
     NotFoundError,
     ValidationError,
     clean_text,
+    create_server_ssl_context,
     is_sensitive_path,
     make_connection_code,
     now_iso,
@@ -50,18 +53,26 @@ class PayloadTooLarge(ValidationError):
     """Request body is larger than MAX_BODY_BYTES (maps to HTTP 413)."""
 
 
+class ConflictError(ValidationError):
+    """Resource state conflict, e.g. an inbox file that already exists (HTTP 409)."""
+
+
 # ---------------------------------------------------------------------------
 # Data directory, configuration and logging
 # ---------------------------------------------------------------------------
 
 def ensure_structure(data) -> None:
     data = Path(data)
-    for sub in ("files", "requests", "log"):
+    for sub in ("files", "requests", "inbox", "log"):
         (data / sub).mkdir(parents=True, exist_ok=True)
 
 
-def ensure_config(data, port: int | None = None) -> dict:
-    """Create config.json on first use and return the effective configuration."""
+def ensure_config(data, port: int | None = None, tls_cert=None, tls_key=None, clear_tls: bool = False) -> dict:
+    """Create config.json on first use and return the effective configuration.
+
+    tls_cert/tls_key store optional TLS PEM paths (absolute) so that ``serve``
+    and ``connection`` default to HTTPS. Pass clear_tls=True to remove them.
+    """
     data = Path(data)
     ensure_structure(data)
     cfg_path = data / "config.json"
@@ -78,6 +89,20 @@ def ensure_config(data, port: int | None = None) -> dict:
         cfg["port"] = port
     elif not isinstance(cfg.get("port"), int):
         cfg["port"] = DEFAULT_PORT
+    if clear_tls:
+        cfg.pop("tls_cert", None)
+        cfg.pop("tls_key", None)
+    elif tls_cert is not None or tls_key is not None:
+        if not tls_cert or not tls_key:
+            raise ValidationError("both --tls-cert and --tls-key are required")
+        cert_path = Path(tls_cert).expanduser().resolve()
+        key_path = Path(tls_key).expanduser().resolve()
+        if not cert_path.is_file():
+            raise ValidationError(f"TLS certificate not found: {cert_path}")
+        if not key_path.is_file():
+            raise ValidationError(f"TLS private key not found: {key_path}")
+        cfg["tls_cert"] = str(cert_path)
+        cfg["tls_key"] = str(key_path)
     cfg["service"] = SERVICE
     cfg["version"] = VERSION
     if existing != cfg:
@@ -89,9 +114,13 @@ def ensure_config(data, port: int | None = None) -> dict:
     return cfg
 
 
-def connection_code(cfg: dict, host: str) -> str:
+def connection_code(cfg: dict, host: str, scheme: str | None = None) -> str:
     """Build the LMG1-... code for a reachable source-host address."""
-    return make_connection_code(f"http://{host}:{cfg['port']}", cfg["token"])
+    if scheme is None:
+        scheme = "https" if cfg.get("tls_cert") and cfg.get("tls_key") else "http"
+    if scheme not in ("http", "https"):
+        raise ValidationError("scheme must be 'http' or 'https'")
+    return make_connection_code(f"{scheme}://{host}:{cfg['port']}", cfg["token"])
 
 
 def append_log(data, line: str) -> None:
@@ -446,6 +475,45 @@ def reply_request(data, request_id: str, message: str) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# Inbox (authenticated uploads from the destination)
+# ---------------------------------------------------------------------------
+
+def _inbox_dir(data) -> Path:
+    return Path(data) / "inbox"
+
+
+def list_inbox(data) -> list[dict]:
+    """List files received via PUT /api/inbox/<name> (oldest first by name)."""
+    data = Path(data)
+    ensure_structure(data)
+    items: list[dict] = []
+    directory = _inbox_dir(data)
+    for path in sorted(directory.iterdir(), key=lambda p: p.name.lower()):
+        try:
+            if not path.is_file() or path.name.endswith(".part") or path.name.startswith("."):
+                continue
+            st = path.stat()
+        except OSError:
+            continue
+        items.append(
+            {
+                "name": path.name,
+                "size": st.st_size,
+                "modified_at": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(st.st_mtime)),
+            }
+        )
+    return items
+
+
+def _valid_inbox_name(name: str) -> bool:
+    if not name or len(name) > 200 or name in (".", "..") or name.startswith("."):
+        return False
+    if "/" in name or "\\" in name or "\x00" in name:
+        return False
+    return safe_filename(name) == name
+
+
+# ---------------------------------------------------------------------------
 # HTTP API
 # ---------------------------------------------------------------------------
 
@@ -585,6 +653,8 @@ class _Handler(BaseHTTPRequestHandler):
             func()
         except PayloadTooLarge as exc:
             self._send_error_json(413, str(exc))
+        except ConflictError as exc:
+            self._send_error_json(409, str(exc))
         except NotFoundError as exc:
             self._send_error_json(404, str(exc))
         except ValidationError as exc:
@@ -605,15 +675,18 @@ class _Handler(BaseHTTPRequestHandler):
     def do_POST(self):  # noqa: N802 - stdlib naming
         self._run(self._route_post)
 
+    def do_PUT(self):  # noqa: N802 - stdlib naming
+        self._run(self._route_put)
+
     def _method_not_allowed(self):
         self.close_connection = True
         self._send_json(
             405,
             {"ok": False, "error": "method not allowed"},
-            extra={"Allow": "GET, POST"},
+            extra={"Allow": "GET, POST, PUT"},
         )
 
-    do_PUT = do_DELETE = do_PATCH = do_OPTIONS = do_HEAD = _method_not_allowed
+    do_DELETE = do_PATCH = do_OPTIONS = do_HEAD = _method_not_allowed
 
     def _route_get(self) -> None:
         if not self._require_auth():
@@ -631,6 +704,13 @@ class _Handler(BaseHTTPRequestHandler):
             self._send_json(
                 200,
                 {"ok": True, "service": SERVICE, "version": VERSION, "resources": list_resources(data)},
+            )
+            return
+
+        if path == "/api/inbox":
+            self._send_json(
+                200,
+                {"ok": True, "service": SERVICE, "version": VERSION, "files": list_inbox(data)},
             )
             return
 
@@ -689,6 +769,98 @@ class _Handler(BaseHTTPRequestHandler):
             return
 
         raise NotFoundError("unknown endpoint")
+
+    def _route_put(self) -> None:
+        if not self._require_auth():
+            return
+        parsed = urllib.parse.urlsplit(self.path)
+        path = parsed.path
+        query = urllib.parse.parse_qs(parsed.query)
+        data = self.app["data"]
+
+        match = re.fullmatch(r"/api/inbox/([^/]+)", path)
+        if not match:
+            raise NotFoundError("unknown endpoint")
+        name = urllib.parse.unquote(match.group(1))
+        if not _valid_inbox_name(name):
+            raise ValidationError("invalid file name for the inbox")
+        overwrite = (query.get("overwrite") or ["0"])[0] in ("1", "true", "yes")
+
+        length_header = self.headers.get("Content-Length")
+        if length_header is None:
+            self.close_connection = True
+            raise ValidationError("Content-Length header is required")
+        try:
+            length = int(length_header)
+        except ValueError:
+            self.close_connection = True
+            raise ValidationError("invalid Content-Length header") from None
+        if length < 0:
+            self.close_connection = True
+            raise ValidationError("invalid Content-Length header")
+        if length > MAX_UPLOAD_BYTES:
+            self.close_connection = True
+            raise PayloadTooLarge(f"upload exceeds {MAX_UPLOAD_BYTES} bytes")
+
+        expected_sha = (self.headers.get("X-Checksum-Sha256") or "").strip().lower()
+        if expected_sha and not re.fullmatch(r"[0-9a-f]{64}", expected_sha):
+            raise ValidationError("X-Checksum-Sha256 must be 64 hex characters")
+
+        inbox = _inbox_dir(data)
+        inbox.mkdir(parents=True, exist_ok=True)
+        dest = inbox / name
+        if dest.exists() and not overwrite:
+            self.close_connection = True
+            raise ConflictError(f"file already exists in inbox: {name} (use overwrite)")
+
+        # Unique hidden temp file so concurrent uploads of the same name cannot interleave.
+        part = inbox / f".{secrets.token_hex(8)}.part"
+        digest = hashlib.sha256()
+        received = 0
+        existed_before = dest.exists()
+        try:
+            with open(part, "wb") as fh:
+                remaining = length
+                while remaining > 0:
+                    block = self.rfile.read(min(DOWNLOAD_CHUNK, remaining))
+                    if not block:
+                        break
+                    fh.write(block)
+                    digest.update(block)
+                    received += len(block)
+                    remaining -= len(block)
+            if received != length:
+                raise IOError(f"incomplete upload ({received} of {length} bytes)")
+            actual_sha = digest.hexdigest()
+            if expected_sha and actual_sha != expected_sha:
+                raise ValidationError("uploaded bytes do not match X-Checksum-Sha256")
+            if dest.exists() and not overwrite:
+                raise ConflictError(f"file already exists in inbox: {name} (use overwrite)")
+            os.replace(part, dest)
+        except Exception as exc:
+            try:
+                part.unlink()
+            except OSError:
+                pass
+            if isinstance(exc, LanMigrateError):
+                raise
+            if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
+                self.close_connection = True
+                return
+            append_log(data, f"upload error for {name}: {exc}")
+            raise LanMigrateError(f"upload failed: {exc}") from exc
+
+        append_log(data, f"inbox upload from {self.address_string()}: {name} ({received} bytes, sha256 {actual_sha[:16]})")
+        self._send_json(
+            201,
+            {
+                "ok": True,
+                "name": name,
+                "size": received,
+                "sha256": actual_sha,
+                "overwritten": existed_before,
+            },
+        )
 
     # -- file download ---------------------------------------------------
     def _serve_download(self, entry: dict) -> None:
@@ -770,10 +942,11 @@ class LanMigrateServer(ThreadingHTTPServer):
 # ---------------------------------------------------------------------------
 
 class DiscoveryResponder:
-    """Answers LANMIGRATE-DISCOVER-V1 datagrams with the HTTP port."""
+    """Answers LANMIGRATE-DISCOVER-V1 datagrams with the HTTP(S) port."""
 
-    def __init__(self, answer_port: int, host: str = "", port: int = DEFAULT_DISCOVERY_PORT):
+    def __init__(self, answer_port: int, host: str = "", port: int = DEFAULT_DISCOVERY_PORT, tls: bool = False):
         self.answer_port = int(answer_port)
+        self.tls = bool(tls)
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.sock.bind((host, int(port)))
@@ -787,7 +960,7 @@ class DiscoveryResponder:
 
     def _run(self) -> None:
         payload = json.dumps(
-            {"service": SERVICE, "version": VERSION, "port": self.answer_port},
+            {"service": SERVICE, "version": VERSION, "port": self.answer_port, "tls": self.tls},
             separators=(",", ":"),
         ).encode("utf-8")
         while not self._stop.is_set():
@@ -819,27 +992,49 @@ def create_server(
     port: int | None = None,
     discovery: bool = True,
     discovery_port: int | None = None,
+    tls_cert=None,
+    tls_key=None,
 ) -> LanMigrateServer:
-    """Create (but do not start) the HTTP server and optional discovery responder."""
+    """Create (but do not start) the HTTP(S) server and optional discovery responder.
+
+    TLS is enabled when *tls_cert* and *tls_key* are supplied or stored in the
+    server configuration (``server init --tls-cert ... --tls-key ...``).
+    """
     data = Path(data)
     cfg = ensure_config(data)
     listen_port = int(port if port is not None else cfg["port"])
     dport = int(discovery_port if discovery_port is not None else DEFAULT_DISCOVERY_PORT)
 
+    cert = tls_cert if tls_cert is not None else cfg.get("tls_cert")
+    key = tls_key if tls_key is not None else cfg.get("tls_key")
+    if bool(cert) != bool(key):
+        raise ValidationError("both tls_cert and tls_key are required to enable TLS")
+
     httpd = LanMigrateServer((host, listen_port), _Handler)
     httpd.app = {"data": data, "token": cfg["token"], "config": cfg}  # type: ignore[attr-defined]
     httpd.discovery = None  # type: ignore[attr-defined]
     httpd.discovery_error = None  # type: ignore[attr-defined]
+    httpd.tls = False  # type: ignore[attr-defined]
+    httpd.scheme = "http"  # type: ignore[attr-defined]
+    if cert and key:
+        ctx = create_server_ssl_context(cert, key)
+        httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
+        httpd.tls = True  # type: ignore[attr-defined]
+        httpd.scheme = "https"  # type: ignore[attr-defined]
     actual_port = httpd.server_address[1]
 
     if discovery:
         try:
-            responder = DiscoveryResponder(actual_port, host="", port=dport)
+            responder = DiscoveryResponder(actual_port, host="", port=dport, tls=bool(cert and key))
             responder.start()
             httpd.discovery = responder  # type: ignore[attr-defined]
         except OSError as exc:
             httpd.discovery_error = str(exc)  # type: ignore[attr-defined]
             append_log(data, f"discovery responder could not bind UDP {dport}: {exc}")
 
-    append_log(data, f"listening on {host}:{actual_port} (discovery={'on' if httpd.discovery else 'off'})")
+    append_log(
+        data,
+        f"listening on {host}:{actual_port} scheme={'https' if cert and key else 'http'} "
+        f"(discovery={'on' if httpd.discovery else 'off'})",
+    )
     return httpd

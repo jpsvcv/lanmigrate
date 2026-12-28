@@ -1,7 +1,8 @@
 # Contributing to LanMigrate
 
 Thanks for considering a contribution. LanMigrate aims to stay small,
-dependency-free, auditable and safe to run on a fresh Windows workstation.
+standard-library-first, auditable and safe to run on a fresh Windows
+workstation.
 
 ## Ground rules
 
@@ -10,10 +11,16 @@ dependency-free, auditable and safe to run on a fresh Windows workstation.
   passphrases, mail archives, conversation exports or company names in code,
   tests, issues, examples or documentation. Use fictional values such as
   `192.168.50.10`, `WS-OLD-01`, `alex` or `example.invalid`.
-- **Standard library only** for runtime code. Do not add runtime dependencies.
+- **Standard library only** for the core runtime (server, client, recovery,
+  TLS transport). Do not add required runtime dependencies. Optional helpers
+  may rely on optional extras or external tools only when those are explicitly
+  documented and gracefully skipped: `certs create` needs `cryptography`
+  (`lanmigrate[tls]`), and `bundle` needs the 7-Zip CLI. Tests must skip (not
+  fail) when an optional tool is missing.
 - **Tests must not require internet access**, real credentials or a
   pre-existing data directory. They should start servers on ephemeral loopback
-  ports and clean up temporary files.
+  ports, use fictional data only, and clean up temporary files. Long-path
+  tests must generate their own fictional paths.
 - **Keep it backward compatible** within 1.x. If the wire protocol changes,
   update `docs/protocol.md` and the version in `lanmigrate/common.py`.
 - **Security first.** Discuss large behavioral changes in an issue before
@@ -28,7 +35,9 @@ python -m unittest discover -s tests -v
 python -m lanmigrate --help
 ```
 
-Python 3.10 or newer is required. There is nothing to install to run the tests.
+Python 3.10 or newer is required. Nothing needs to be installed to run the
+tests; the TLS and bundle tests run when `cryptography` and the 7-Zip CLI are
+available and are skipped otherwise.
 
 ## Style
 

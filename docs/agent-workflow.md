@@ -11,14 +11,15 @@ This document explains how to use it safely and effectively. The commands are th
  ┌─────────────────────────────────────┐        ┌─────────────────────────────────────┐
  │  lanmigrate server serve            │        │  Destination agent / operator       │
  │   - catalog (resources, hashes)     │◄──────►│   - client configure / list / get   │
- │   - requests/req-*.json             │  HTTP  │   - client request / await          │
- │  Source operator or source agent    │  LAN   │   - client watch                    │
- │   - server requests / reply         │        │                                     │
+ │   - requests/req-*.json             │HTTP(S) │   - client request / await          │
+ │   - inbox/ (client uploads)         │  LAN   │   - client watch / upload           │
+ │  Source operator or source agent    │        │                                     │
+ │   - server requests / reply / inbox │        │                                     │
  │   - server add (instructions, files)│        │                                     │
  └─────────────────────────────────────┘        └─────────────────────────────────────┘
 ```
 
-The two sides do not share a shell or a clipboard. Everything that crosses the boundary is either a catalog resource (a file with a hash) or a request/reply message (plain text, up to 16 KiB).
+The two sides do not share a shell or a clipboard. Everything that crosses the boundary is either a catalog resource (a file with a hash), an inbox upload (a file with a hash, listed by `server inbox`), or a request/reply message (plain text, up to 16 KiB). If TLS is enabled on the server, configure the destination with `client configure --ca ca.crt` before using any of these commands; the `LMG1-...` code then starts with `https://`.
 
 ## Two communication patterns
 

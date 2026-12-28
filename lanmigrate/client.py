@@ -1,9 +1,11 @@
 """Destination-host client: configuration, HTTP API, resumable downloads, discovery."""
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import socket
+import ssl
 import sys
 import time
 import urllib.error
@@ -18,6 +20,8 @@ from .common import (
     SERVICE,
     LanMigrateError,
     NotFoundError,
+    ValidationError,
+    create_client_ssl_context,
     default_client_config,
     format_size,
     normalize_url,
@@ -45,13 +49,13 @@ class AwaitTimeout(LanMigrateError):
 # Client configuration
 # ---------------------------------------------------------------------------
 
-def save_config(path, url: str, token: str) -> Path:
-    """Persist URL + token outside the repository (best effort 0600)."""
+def save_config(path, url: str, token: str, ca=None) -> Path:
+    """Persist URL + token (+ optional CA PEM path) outside the repository (0600 best effort)."""
     path = Path(path)
-    write_json_atomic(
-        path,
-        {"url": normalize_url(url), "token": str(token), "saved_at": now_iso()},
-    )
+    data = {"url": normalize_url(url), "token": str(token), "saved_at": now_iso()}
+    if ca:
+        data["ca"] = str(ca)
+    write_json_atomic(path, data)
     try:
         os.chmod(path, 0o600)
     except OSError:
@@ -60,14 +64,17 @@ def save_config(path, url: str, token: str) -> Path:
 
 
 def load_config(path=None) -> dict:
-    """Load the client configuration and return {'url', 'token'}."""
+    """Load the client configuration and return {'url', 'token'[, 'ca']}."""
     cfg_path = Path(path).expanduser() if path else default_client_config()
     cfg = read_json(cfg_path, None) if cfg_path.exists() else None
     if not isinstance(cfg, dict) or not cfg.get("url") or not cfg.get("token"):
         raise LanMigrateError(
             f"client is not configured ({cfg_path}); run: lanmigrate client configure --code LMG1-..."
         )
-    return {"url": normalize_url(cfg["url"]), "token": str(cfg["token"])}
+    out = {"url": normalize_url(cfg["url"]), "token": str(cfg["token"])}
+    if cfg.get("ca"):
+        out["ca"] = str(cfg["ca"]).strip()
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -75,12 +82,18 @@ def load_config(path=None) -> dict:
 # ---------------------------------------------------------------------------
 
 class ApiClient:
-    """Small standard-library HTTP client for the LanMigrate API."""
+    """Small standard-library HTTP(S) client for the LanMigrate API."""
 
-    def __init__(self, url: str, token: str, timeout: float = 30.0):
+    def __init__(self, url: str, token: str, timeout: float = 30.0, ca=None):
         self.url = normalize_url(url)
         self.token = str(token)
         self.timeout = float(timeout)
+        self.ca = str(ca).strip() if ca else ""
+        self._ssl_context = create_client_ssl_context(self.ca or None)
+        self._opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            urllib.request.HTTPSHandler(context=self._ssl_context),
+        )
 
     def _headers(self, extra: dict | None = None) -> dict:
         headers = {"Authorization": f"Bearer {self.token}", "Accept": "application/json"}
@@ -90,7 +103,7 @@ class ApiClient:
 
     def _open(self, request: urllib.request.Request, timeout: float | None = None):
         try:
-            return urllib.request.urlopen(request, timeout=timeout if timeout is not None else self.timeout)
+            return self._opener.open(request, timeout=timeout if timeout is not None else self.timeout)
         except urllib.error.HTTPError as exc:
             detail = ""
             try:
@@ -112,7 +125,7 @@ class ApiClient:
                 if detail:
                     message += f": {detail}"
             raise ApiError(message, exc.code) from None
-        except (urllib.error.URLError, TimeoutError, socket.timeout, OSError) as exc:
+        except (urllib.error.URLError, TimeoutError, socket.timeout, OSError, ssl.SSLError) as exc:
             reason = getattr(exc, "reason", exc)
             raise ApiError(f"cannot reach LanMigrate server at {self.url} ({reason})") from None
 
@@ -178,6 +191,99 @@ class ApiClient:
         if not isinstance(req, dict):
             raise ApiError("server returned an unexpected request payload")
         return req
+
+    def list_inbox(self) -> list[dict]:
+        return list(self._json_request("GET", "/api/inbox").get("files") or [])
+
+    def upload_file(self, path, name: str | None = None, overwrite: bool = False, quiet: bool = False) -> dict:
+        """Upload a local file to the server inbox (PUT /api/inbox/<name>)."""
+        src = Path(path).expanduser()
+        if not src.is_file():
+            raise NotFoundError(f"file not found: {src}")
+        upload_name = safe_filename(name or src.name)
+        if name is not None and upload_name != name:
+            raise ValidationError("invalid inbox file name")
+        if not upload_name or upload_name in (".", "..") or upload_name.startswith("."):
+            raise ValidationError("invalid inbox file name")
+        size = src.stat().st_size
+        digest = sha256_file(src)
+
+        parsed = urllib.parse.urlsplit(self.url)
+        host = parsed.hostname
+        scheme = parsed.scheme
+        port = parsed.port or (443 if scheme == "https" else 80)
+        base_path = parsed.path.rstrip("/")
+        target = f"{base_path}/api/inbox/{urllib.parse.quote(upload_name, safe='')}"
+        if overwrite:
+            target += "?overwrite=1"
+
+        timeout = max(self.timeout, 120.0)
+        if scheme == "https":
+            conn = http.client.HTTPSConnection(host, port, context=self._ssl_context, timeout=timeout)
+        else:
+            conn = http.client.HTTPConnection(host, port, timeout=timeout)
+        showed_progress = False
+        try:
+            conn.putrequest("PUT", target)
+            conn.putheader("Authorization", f"Bearer {self.token}")
+            conn.putheader("Accept", "application/json")
+            conn.putheader("Content-Type", "application/octet-stream")
+            conn.putheader("Content-Length", str(size))
+            conn.putheader("X-Checksum-Sha256", digest)
+            conn.endheaders()
+            sent = 0
+            last_report = time.monotonic()
+            with open(src, "rb") as fh:
+                while True:
+                    block = fh.read(DOWNLOAD_CHUNK)
+                    if not block:
+                        break
+                    conn.send(block)
+                    sent += len(block)
+                    if not quiet:
+                        now = time.monotonic()
+                        if now - last_report >= 0.5 or sent >= size:
+                            pct = (sent / size * 100.0) if size else 100.0
+                            print(
+                                f"\rUploading {upload_name}: {pct:5.1f}% ({sent}/{size} bytes)",
+                                end="",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                            showed_progress = True
+                            last_report = now
+            try:
+                response = conn.getresponse()
+                raw = response.read()
+                status = int(response.status)
+            except (OSError, ssl.SSLError, socket.timeout, http.client.HTTPException) as exc:
+                raise ApiError(f"cannot reach LanMigrate server at {self.url} ({exc})") from None
+        except (OSError, ssl.SSLError, socket.timeout, http.client.HTTPException) as exc:
+            raise ApiError(f"cannot reach LanMigrate server at {self.url} ({exc})") from None
+        finally:
+            if showed_progress and not quiet:
+                print(file=sys.stderr, flush=True)
+            try:
+                conn.close()
+            except Exception:
+                pass
+        try:
+            obj = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            obj = None
+        if status == 401:
+            raise ApiError("authentication failed (HTTP 401): check the connection code/token", 401)
+        if status not in (200, 201):
+            detail = str(obj.get("error") or "") if isinstance(obj, dict) else ""
+            message = f"server returned HTTP {status}"
+            if detail:
+                message += f": {detail}"
+            raise ApiError(message, status)
+        if not isinstance(obj, dict) or not obj.get("ok"):
+            raise ApiError("server returned an unexpected upload response")
+        if obj.get("sha256") != digest or int(obj.get("size", -1)) != size:
+            raise ApiError("server checksum/size confirmation does not match the uploaded file")
+        return obj
 
 
 # ---------------------------------------------------------------------------
@@ -405,11 +511,14 @@ def discover_servers(
                 continue
             if not (0 < answer_port < 65536):
                 continue
-            url = f"http://{addr[0]}:{answer_port}"
+            use_tls = bool(obj.get("tls"))
+            scheme = "https" if use_tls else "http"
+            url = f"{scheme}://{addr[0]}:{answer_port}"
             found[url] = {
                 "url": url,
                 "host": addr[0],
                 "port": answer_port,
+                "tls": use_tls,
                 "version": str(obj.get("version") or ""),
             }
         return sorted(found.values(), key=lambda item: item["url"])

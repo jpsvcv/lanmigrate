@@ -18,9 +18,10 @@ This document explains how LanMigrate is put together, why it is built this way,
 
 - Whole-disk cloning or bare-metal imaging.
 - Copying browser profiles, cookies, OS credential stores or DPAPI-bound application state.
-- Encrypting traffic (use a VPN/TLS reverse proxy if the LAN is not trusted) or encrypting files (use 7-Zip AES-256 for bundles).
+- Mandatory transport encryption: native TLS is **optional** (bring your own PEM certificate/key, or generate them with the optional `certs` helper). Files themselves are not encrypted by the transfer layer; use 7-Zip AES-256 for secrets.
 - Remote shell / remote execution.
 - Internet exposure, NAT traversal, relay servers or multi-user access control.
+- Full archive/backup management: `lanmigrate recover` repairs missing files against a ZIP, a directory or a manifest; it does not create backups or delete anything in the destination.
 
 ## Components
 
@@ -28,63 +29,75 @@ This document explains how LanMigrate is put together, why it is built this way,
 flowchart TB
     subgraph SRC["Source workstation"]
         direction TB
-        SCLI["CLI: server init / add / list / remove / connection / requests / reply / serve"]
+        SCLI["CLI: server init / add / list / remove / connection / requests / reply / serve / inbox"]
         CAT["catalog.json<br/>list of entries with id, name, filename,<br/>category, size, sha256, mtime_ns, path|stored"]
         REQ["requests/req-*.json<br/>one file per request"]
+        INBOX["inbox/<br/>client uploads (not auto-cataloged)"]
         FILES["files/ (only with --copy)<br/>stored copies of resources"]
         ORIG["Original files referenced in place"]
-        HTTP["LanMigrateServer<br/>ThreadingHTTPServer + _Handler"]
+        HTTP["LanMigrateServer<br/>ThreadingHTTPServer + _Handler<br/>(optional TLS wrap)"]
         DISC["DiscoveryResponder<br/>UDP thread"]
         SCLI --> CAT
         SCLI --> REQ
+        SCLI --> INBOX
         HTTP --> CAT
         HTTP --> REQ
+        HTTP --> INBOX
         HTTP --> ORIG
         HTTP --> FILES
-        DISC -. "advertises HTTP port" .-> HTTP
+        DISC -. "advertises HTTP(S) port + tls flag" .-> HTTP
     end
     subgraph DST["Destination workstation"]
         direction TB
-        CCLI["CLI: client configure / ping / list / get / request / await / watch / discover"]
-        CFG["client.json<br/>(url, token)"]
+        CCLI["CLI: client configure / ping / list / get / upload / request / await / watch / discover"]
+        CFG["client.json<br/>(url, token, optional ca)"]
         STATE["watch-state.json<br/>(seen request ids)"]
         PART[".part files → downloads/"]
         CCLI --> CFG
         CCLI --> STATE
         CCLI --> PART
     end
-    CCLI -- "HTTP (Bearer token)" --> HTTP
+    CCLI -- "HTTP(S) (Bearer token)" --> HTTP
     CCLI -. "UDP broadcast" .-> DISC
 ```
+
+### Standalone helpers
+
+- **`lanmigrate/recover.py`** (`lanmigrate recover`) — offline, standard-library long-path recovery of missing files against a ZIP archive, a source directory or a manifest, with dry-run, non-overwriting selective extraction, SHA-256 verification and JSON report. See [recovery.md](recovery.md).
+- **`lanmigrate/certs.py`** (`lanmigrate certs create`) — optional local CA + server certificate generator (PEM) using the optional `cryptography` package. Only needed to produce certificates; the server and client use the standard-library `ssl` module with the generated PEM files.
+- **`lanmigrate/bundle.py`** (`lanmigrate bundle pack|list|unpack`) — optional AES-256 7z bundles (encrypted headers) whose password is derived from the shared token with PBKDF2-HMAC-SHA256, using the external 7-Zip CLI.
 
 ### Source side (`lanmigrate/server.py`)
 
 - **Catalog store** — `catalog.json` in the data directory. Entries are plain dictionaries; local paths (`path` or `stored`) are internal and never returned by the API.
 - **Request store** — one JSON file per request under `requests/`. The filename is the request ID (validated against `^req-\d{8}-\d{6}-[0-9a-f]{4}$`).
-- **HTTP API** — `LanMigrateServer` (a `ThreadingHTTPServer`) with a single `_Handler`. Routing is explicit and small: ping, catalog, download, request list/create/get/reply.
-- **Discovery responder** — a daemon thread that listens on UDP 18871 (configurable), answers `LANMIGRATE-DISCOVER-V1` with the HTTP port and never exposes file data.
+- **HTTP(S) API** — `LanMigrateServer` (a `ThreadingHTTPServer`) with a single `_Handler`. Routing is explicit and small: ping, catalog, download, inbox list/upload (`PUT`), request list/create/get/reply. When TLS is configured, `create_server` wraps the listening socket with an `ssl.SSLContext` (TLS 1.2+) before serving; the handler code is unchanged.
+- **Inbox store** — `<data>/inbox/` holds files uploaded with `PUT /api/inbox/<name>`. Uploads stream to a hidden unique temp file, are hashed while receiving, optionally checked against `X-Checksum-Sha256`, and atomically renamed into place. `list_inbox` hides temp files. The inbox is never auto-added to the catalog.
+- **Discovery responder** — a daemon thread that listens on UDP 18871 (configurable), answers `LANMIGRATE-DISCOVER-V1` with the HTTP(S) port and a `tls` flag, and never exposes file data.
 - **Logging** — `<data>/log/server.log`, one line per HTTP request (client address, method path status) plus server lifecycle and unexpected errors (traceback appended to the log, generic 500 to the client).
 
 ### Destination side (`lanmigrate/client.py`)
 
-- **Configuration** — `client.json` with `url`, `token`, `saved_at`, written atomically with best-effort `0600` permissions. Default location is outside the repository and can be redirected with `--config` or `LANMIGRATE_CLIENT_CONFIG`.
-- **API client** — `ApiClient`, a thin `urllib.request` wrapper that adds the bearer token, parses JSON responses and converts HTTP/transport errors into `ApiError` with the status code and server message.
+- **Configuration** — `client.json` with `url`, `token`, `saved_at` and optional `ca` (pinned CA certificate path for HTTPS), written atomically with best-effort `0600` permissions. Default location is outside the repository and can be redirected with `--config` or `LANMIGRATE_CLIENT_CONFIG`.
+- **API client** — `ApiClient`, a thin `urllib.request` wrapper that adds the bearer token, parses JSON responses and converts HTTP/transport errors into `ApiError` with the status code and server message. It builds an `ssl.SSLContext` (system trust store, or only the pinned CA) and disables environment proxies so LAN traffic goes direct.
 - **Download engine** — `download_resource` handles metadata, destination conflict checks, `.part` files, `Range` requests, verification and atomic replacement.
+- **Upload helper** — `ApiClient.upload_file` streams a local file with `http.client` (`PUT /api/inbox/<name>`), sends `X-Checksum-Sha256`, reports progress on stderr and checks the size/SHA-256 echoed by the server.
 - **Request helpers** — `await_request` polls a request until answered or until timeout; `watch` (in the CLI) polls pending requests and remembers seen IDs in `watch-state.json`.
 - **Discovery** — `discover_servers` sends a UDP broadcast (or unicast) probe and collects replies for the timeout period.
 
 ### Shared (`lanmigrate/common.py`)
 
-Constants (service name, version, ports, limits), atomic JSON read/write, SHA-256 hashing, slug/filename sanitisation, sensitive-name detection, URL validation and `LMG1-` connection-code encoding/decoding. Both server and client depend only on this module and the standard library.
+Constants (service name, version, ports, limits, upload cap), atomic JSON read/write, SHA-256 hashing, slug/filename sanitisation, sensitive-name detection, URL validation, `LMG1-` connection-code encoding/decoding and the TLS context helpers (`create_server_ssl_context`, `create_client_ssl_context`). Server, client, recovery and CLI depend only on this module and the standard library; `certs.py` additionally needs the optional `cryptography` package.
 
 ## Data directory layout (source)
 
 ```text
 <data>/
-├── config.json          # token, port, service, version, created_at
+├── config.json          # token, port, service, version, created_at, optional tls_cert/tls_key
 ├── catalog.json         # list of catalog entries
 ├── files/               # only used by resources added with --copy
 │   └── <id>__<filename>
+├── inbox/               # files uploaded by clients (PUT /api/inbox/<name>)
 ├── requests/            # one JSON file per request
 │   └── req-20260115-143012-7f3a.json
 └── log/
@@ -98,10 +111,14 @@ Constants (service name, version, ports, limits), atomic JSON read/write, SHA-25
   "token": "<random url-safe secret>",
   "created_at": "2026-01-15T09:00:00+00:00",
   "port": 18870,
+  "tls_cert": "D:\\migration\\tls\\server-fullchain.crt",
+  "tls_key": "D:\\migration\\tls\\server.key",
   "service": "lanmigrate",
-  "version": "1.0.0"
+  "version": "1.1.0"
 }
 ```
+
+`tls_cert`/`tls_key` are only present when TLS was configured with `server init --tls-cert ... --tls-key ...`; `server init --no-tls` removes them.
 
 `catalog.json` entries (internal):
 
@@ -231,7 +248,7 @@ sequenceDiagram
 
 - IDs embed a local timestamp (`req-YYYYMMDD-HHMMSS-`) plus 4 random hex characters and are regenerated on collision.
 - Sending a second reply overwrites the reply and refreshes `answered_at`/`updated_at`.
-- There is no delete/close command in 1.0; the `requests/` directory is an audit log. Operators can archive or remove old request files when the server is stopped.
+- There is no delete/close command; the `requests/` directory is an audit log. Operators can archive or remove old request files when the server is stopped.
 - The destination `watch` command keeps a local list of seen IDs (last 500) in `watch-state.json`, so restarting a watcher does not replay old pending requests. Delete that file (or pass `--state`) to start fresh.
 
 ## Concurrency and durability
@@ -243,7 +260,7 @@ sequenceDiagram
 
 ## Discovery
 
-- The server optionally starts a UDP responder bound to `0.0.0.0:<discovery-port>` (default 18871). It ignores every datagram except the exact magic `LANMIGRATE-DISCOVER-V1`, then replies with a small JSON object containing the service name, version and HTTP port.
+- The server optionally starts a UDP responder bound to `0.0.0.0:<discovery-port>` (default 18871). It ignores every datagram except the exact magic `LANMIGRATE-DISCOVER-V1`, then replies with a small JSON object containing the service name, version, HTTP(S) port and `tls` flag. The client turns the flag into an `https://` URL.
 - If the UDP port cannot be bound (for example another instance is running), the HTTP server still starts; a warning is logged and `discovery_error` is recorded.
 - The client `discover` command sends the magic to `255.255.255.255:<port>` (or `--target`) and collects replies until the timeout. Broadcast does not cross routers by default — across subnets, use the connection code with the source IP directly.
 
@@ -251,7 +268,10 @@ sequenceDiagram
 
 | Decision | Rationale | Trade-off |
 |---|---|---|
-| HTTP with bearer token, no TLS | Zero setup on fresh Windows PCs; adequate for a trusted LAN | No confidentiality/integrity on the wire; use VPN/TLS proxy on untrusted networks |
+| HTTP with bearer token, TLS optional (1.1.0) | Zero setup on fresh Windows PCs; native TLS is one flag away for untrusted LANs, with a local CA helper for pinning | Without TLS: no confidentiality/integrity on the wire. TLS is disabled by default to preserve the zero-setup experience |
+| Token-derived 7z bundles (optional `bundle`) | No separate passphrase to exchange; both ends already hold the token | Token compromise also exposes bundles; derived password is visible in local process arguments — documented in the security model |
+| Inbox as a plain directory + `PUT` | Uploads reuse the same port, token and TLS; no extra service; atomic rename avoids partial files | Token holders can write to the inbox; 1 GiB per-file cap, not auto-cataloged, no per-user quotas |
+| Recovery via manifest + extended-length paths | Works without enabling `LongPathsEnabled`; exact missing/verified accounting; no overwrites | Requires the source (ZIP or directory) or a manifest; dry-run checks only presence/size, not source hashes |
 | Curated catalog by reference (default) | Avoids duplicating multi-GB files and works with files anywhere on disk | Moving/renaming a referenced file makes the entry unavailable until re-added |
 | `--copy` option | Self-contained data directory; useful for small bundles and reproducible archives | Uses extra disk space; remove with `--delete-copied` when done |
 | Single shared token | Simple, works for one operator and one destination | No per-user roles or revocation short of rotating the token |
@@ -270,13 +290,15 @@ sequenceDiagram
 | Discovery port | 18871 | `DEFAULT_DISCOVERY_PORT`; `--discovery-port` |
 | Bind address (`serve`) | `0.0.0.0` | `--host` |
 | Request/reply message | 16 KiB max (UTF-8) | `MAX_MESSAGE_BYTES` |
-| HTTP request body | 64 KiB max | `MAX_BODY_BYTES` |
+| JSON request body | 64 KiB max | `MAX_BODY_BYTES` |
+| Inbox upload | 1 GiB max per file | `MAX_UPLOAD_BYTES` |
 | Resource ID | 1–64 chars, `[a-z0-9._-]` | `RESOURCE_ID_RE` |
 | Hash chunk / download chunk | 1 MiB / 256 KiB | `HASH_CHUNK`, `DOWNLOAD_CHUNK` |
 | Seen requests kept in watch state | last 500 | CLI watch |
 
 ## Extension points
 
-- **New endpoints** belong in `_Handler._route_get` / `_route_post` with explicit path regexes and a function in the store modules; keep the `{ok, ...}` JSON envelope.
-- **New storage backends** would replace `catalog.json` / `requests/` helpers; keep atomic writes and ID validation.
-- **TLS** can be added in front of the server (reverse proxy) without changing the client, since it already accepts `https://` URLs in connection codes.
+- **New endpoints** belong in `_Handler._route_get` / `_route_post` / `_route_put` with explicit path regexes and a function in the store modules; keep the `{ok, ...}` JSON envelope.
+- **New storage backends** would replace `catalog.json` / `requests/` / inbox helpers; keep atomic writes and ID validation.
+- **TLS** can also be added in front of the server (reverse proxy) without changing the client, since it accepts `https://` URLs in connection codes; native TLS wraps the listening socket inside `create_server` and needs no handler changes.
+- **Recovery** works on any manifest with relative paths, sizes and SHA-256; the manifest generator can be reused for other archive formats as long as it produces that shape.

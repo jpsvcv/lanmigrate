@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lanmigrate"
-version = "1.0.0"
+version = "1.1.0"
 description = "Auditable, offline-first workstation migration toolkit over the local network."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -25,6 +25,10 @@ classifiers = [
   "Topic :: System :: Systems Administration",
   "Topic :: Utilities",
 ]
+
+[project.optional-dependencies]
+# Only `lanmigrate certs create` needs this; the server/client use the stdlib ssl module.
+tls = ["cryptography>=41"]
 
 [project.scripts]
 lanmigrate = "lanmigrate.cli:main"

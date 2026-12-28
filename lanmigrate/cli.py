@@ -8,7 +8,10 @@ import sys
 import time
 from pathlib import Path
 
+from . import bundle as bundle_lib
+from . import certs as certs_lib
 from . import client as client_lib
+from . import recover as recover_lib
 from . import server as server_lib
 from .client import ApiClient, AwaitTimeout, discover_servers, download_resource
 from .client import await_request as wait_for_request
@@ -17,6 +20,7 @@ from .common import (
     DEFAULT_HOST,
     VERSION,
     LanMigrateError,
+    ValidationError,
     configure_stdio,
     default_client_config,
     default_data_dir,
@@ -46,7 +50,7 @@ def _resolve_client_config(args) -> Path:
 
 def _api_from_args(args) -> ApiClient:
     cfg = client_lib.load_config(_resolve_client_config(args))
-    return ApiClient(cfg["url"], cfg["token"])
+    return ApiClient(cfg["url"], cfg["token"], ca=cfg.get("ca"))
 
 
 def _url_host(host: str) -> str:
@@ -92,12 +96,27 @@ def _print_request_block(req: dict) -> None:
 
 def cmd_server_init(args) -> int:
     data = _resolve_data(args)
-    cfg = server_lib.ensure_config(data, port=args.port)
+    tls_cert = getattr(args, "tls_cert", None)
+    tls_key = getattr(args, "tls_key", None)
+    if getattr(args, "no_tls", False):
+        tls_cert = tls_key = None
+    cfg = server_lib.ensure_config(
+        data,
+        port=args.port,
+        tls_cert=tls_cert,
+        tls_key=tls_key,
+        clear_tls=bool(getattr(args, "no_tls", False)),
+    )
+    scheme = "https" if cfg.get("tls_cert") and cfg.get("tls_key") else "http"
     print(f"LanMigrate {VERSION} server data directory: {data}")
-    print(f"HTTP port stored in configuration: {cfg['port']}")
+    print(f"{scheme.upper()} port stored in configuration: {cfg['port']}")
+    if scheme == "https":
+        print(f"TLS certificate: {cfg['tls_cert']}")
+        print(f"TLS private key: {cfg['tls_key']} (keep private)")
     print(f"Access token generated and stored in: {data / 'config.json'} (keep this file private)")
     print()
     print("Next steps:")
+    print("  (optional TLS)  lanmigrate certs create --out <tls-dir> --ip <source-IP>")
     print(f"  1. lanmigrate server add <file-or-folder-archive> --data \"{data}\"")
     print(f"  2. lanmigrate server connection --host <source-LAN-IP> --data \"{data}\"")
     print(f"  3. lanmigrate server serve --data \"{data}\"")
@@ -107,7 +126,8 @@ def cmd_server_init(args) -> int:
 def cmd_server_connection(args) -> int:
     data = _resolve_data(args)
     cfg = server_lib.ensure_config(data)
-    code = server_lib.connection_code(cfg, host=_url_host(args.host))
+    scheme = "https" if getattr(args, "https", False) else None
+    code = server_lib.connection_code(cfg, host=_url_host(args.host), scheme=scheme)
     print(code)
     print(
         "Note: this code contains the access token. Share it only with the destination "
@@ -125,10 +145,13 @@ def cmd_server_serve(args) -> int:
         port=args.port,
         discovery=not args.no_discovery,
         discovery_port=args.discovery_port,
+        tls_cert=getattr(args, "tls_cert", None),
+        tls_key=getattr(args, "tls_key", None),
     )
     port = httpd.server_address[1]
+    scheme = getattr(httpd, "scheme", "http")
     print(f"LanMigrate {VERSION} serving {data}")
-    print(f"  HTTP API:  http://{_url_host(args.host)}:{port}")
+    print(f"  {scheme.upper()} API:  {scheme}://{_url_host(args.host)}:{port}")
     if httpd.discovery is not None:
         print(f"  Discovery: UDP {httpd.discovery.port} (LAN broadcast)")
     elif httpd.discovery_error:
@@ -144,6 +167,21 @@ def cmd_server_serve(args) -> int:
         if httpd.discovery is not None:
             httpd.discovery.stop()
         httpd.server_close()
+    return 0
+
+
+def cmd_server_inbox(args) -> int:
+    data = _resolve_data(args)
+    files = server_lib.list_inbox(data)
+    if args.json:
+        _print_json(files)
+        return 0
+    if not files:
+        print("Inbox is empty.")
+        return 0
+    print(f"{'SIZE':>12}  {'MODIFIED':<25}  NAME")
+    for item in files:
+        print(f"{format_size(item.get('size')):>12}  {str(item.get('modified_at', '')):<25}  {item.get('name')}")
     return 0
 
 
@@ -239,12 +277,30 @@ def cmd_client_configure(args) -> int:
     if args.url:
         url = normalize_url(args.url)
     cfg_path = _resolve_client_config(args)
+    existing_ca = ""
+    if cfg_path.exists():
+        try:
+            existing_ca = client_lib.load_config(cfg_path).get("ca", "")
+        except LanMigrateError:
+            existing_ca = ""
+    ca = getattr(args, "ca", None)
+    if ca is None:
+        # No --ca given: keep a previously pinned CA (harmless for http:// URLs, required for https://).
+        ca = existing_ca
+    ca = str(ca or "").strip()
+    if ca:
+        ca_path = Path(ca).expanduser().resolve()
+        if not ca_path.is_file():
+            raise ValidationError(f"CA certificate file not found: {ca_path}")
+        ca = str(ca_path)
     if not args.no_test:
-        api = ApiClient(url, token, timeout=10.0)
+        api = ApiClient(url, token, timeout=10.0, ca=ca or None)
         info = api.ping()
         print(f"Connection verified: {url} (LanMigrate {info.get('version', '?')})")
-    client_lib.save_config(cfg_path, url, token)
+    client_lib.save_config(cfg_path, url, token, ca=ca or None)
     print(f"Client configuration saved to {cfg_path}")
+    if ca:
+        print(f"CA certificate: {ca}")
     return 0
 
 
@@ -284,6 +340,24 @@ def cmd_client_get(args) -> int:
         force=args.force,
     )
     print(path)
+    return 0
+
+
+def cmd_client_upload(args) -> int:
+    api = _api_from_args(args)
+    result = api.upload_file(
+        args.path,
+        name=args.name,
+        overwrite=args.overwrite,
+        quiet=args.quiet,
+    )
+    if args.json:
+        _print_json(result)
+    else:
+        print(
+            f"Uploaded {result.get('name')} ({format_size(result.get('size'))}, "
+            f"sha256 {str(result.get('sha256', ''))[:16]}...)"
+        )
     return 0
 
 
@@ -396,6 +470,146 @@ def cmd_client_discover(args) -> int:
 
 
 # ---------------------------------------------------------------------------
+# Long-path recovery and TLS certificate helpers
+# ---------------------------------------------------------------------------
+
+def cmd_recover(args) -> int:
+    archive = getattr(args, "archive", None)
+    source_dir = getattr(args, "source_dir", None)
+    if bool(archive) == bool(source_dir):
+        raise ValidationError("provide exactly one of --archive or --source-dir")
+    if getattr(args, "emit_manifest", None):
+        manifest = (
+            recover_lib.build_manifest_from_zip(archive)
+            if archive
+            else recover_lib.build_manifest_from_dir(source_dir)
+        )
+        recover_lib.write_manifest(args.emit_manifest, manifest)
+        print(f"Manifest written: {args.emit_manifest} ({len(manifest['entries'])} entries)")
+        return 0
+    if not args.dest:
+        raise ValidationError("--dest is required (or use --emit-manifest to only build a manifest)")
+    manifest = recover_lib.load_manifest(args.manifest) if args.manifest else None
+    report = recover_lib.recover_files(
+        args.dest,
+        archive=archive,
+        source_dir=source_dir,
+        manifest=manifest,
+        dry_run=bool(args.dry_run),
+    )
+    if args.report:
+        write_json_atomic(Path(args.report).expanduser(), report)
+    if args.json:
+        _print_json(report)
+    else:
+        s = report["summary"]
+        mode = "DRY-RUN" if report["dry_run"] else "RECOVERY"
+        print(f"LanMigrate {mode}: {report['destination']}")
+        print(
+            f"  expected={s['expected']} verified={s['present_verified']} missing={s['missing']} "
+            f"recovered={s['recovered']} would_recover={s['would_recover']} conflicts={s['conflicts']} "
+            f"unrecoverable={s['unrecoverable']} failed={s['failed']} unsafe={s['unsafe_paths']}"
+        )
+        print(f"  result: {'OK' if s['ok'] else 'INCOMPLETE'}")
+        if args.report:
+            print(f"  report: {args.report}")
+        if not s["ok"]:
+            for item in report["files"]:
+                if item["status"] in recover_lib.BLOCKING_STATUSES:
+                    print(f"  - [{item['status']}] {item['path']}: {item.get('error', '')}", file=sys.stderr)
+    return 0 if report["summary"]["ok"] else 3
+
+
+def cmd_certs_create(args) -> int:
+    info = certs_lib.generate_ca_and_server_cert(
+        args.out,
+        ips=args.ip or [],
+        dns_names=args.dns or [],
+        force=bool(args.force),
+        common_name=args.common_name,
+    )
+    if args.json:
+        _print_json(info)
+        return 0
+    print(f"TLS files written to: {info['out_dir']}")
+    print(f"  CA certificate:      {info['ca_cert']} (share with the client; public)")
+    print(f"  CA private key:      {info['ca_key']} (keep private; never share)")
+    print(f"  Server certificate:  {info['server_cert']} (full chain: {info['server_fullchain']})")
+    print(f"  Server private key:  {info['server_key']} (keep private)")
+    print(f"  SAN DNS: {', '.join(info['dns_names'])} | SAN IP: {', '.join(info['ip_addresses'])}")
+    print(f"  CA SHA-256 pin:      {info['ca_fingerprint_sha256']}")
+    print(f"  Server SHA-256:      {info['server_fingerprint_sha256']}")
+    print(f"  Valid until:         {info['valid_until']}")
+    print()
+    print("Enable TLS on the server:")
+    print(f"  lanmigrate server init --tls-cert \"{info['server_fullchain']}\" --tls-key \"{info['server_key']}\"")
+    print("Or start it one-off:")
+    print(f"  lanmigrate server serve --tls-cert \"{info['server_fullchain']}\" --tls-key \"{info['server_key']}\"")
+    print("Configure the destination with the CA certificate:")
+    print(f"  lanmigrate client configure --code LMG1-... --ca \"{info['ca_cert']}\"")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Optional encrypted bundles (token-derived key, 7-Zip CLI)
+# ---------------------------------------------------------------------------
+
+def _bundle_config(args) -> str:
+    """Use --config explicitly, or pick the server config when --data is given."""
+    if getattr(args, "config", None):
+        return str(Path(args.config).expanduser())
+    if getattr(args, "data", None):
+        return str(Path(args.data).expanduser() / "config.json")
+    raise LanMigrateError("pass --config <client config or server config.json> (or --data for a server)")
+
+
+def cmd_bundle_pack(args) -> int:
+    result = bundle_lib.pack_bundle(
+        args.source,
+        args.archive,
+        _bundle_config(args),
+        sevenzip=args.sevenzip,
+        force=bool(args.force),
+    )
+    if args.json:
+        _print_json(result)
+    else:
+        print(f"Encrypted bundle created: {result['archive']}")
+        print(f"  size: {result['bytes']} bytes | sha256: {result['sha256']}")
+        print("  AES-256 with encrypted headers; key derived from the LanMigrate token (PBKDF2-HMAC-SHA256).")
+    return 0
+
+
+def cmd_bundle_list(args) -> int:
+    result = bundle_lib.list_bundle(args.archive, _bundle_config(args), sevenzip=args.sevenzip)
+    if args.json:
+        _print_json(result)
+    else:
+        print(f"Bundle OK: {result['archive']} ({result['bytes']} bytes)")
+        for entry in result["entries"]:
+            print(f"  {entry.get('Path', '')}")
+    return 0
+
+
+def cmd_bundle_unpack(args) -> int:
+    result = bundle_lib.unpack_bundle(
+        args.archive,
+        args.dest,
+        _bundle_config(args),
+        sevenzip=args.sevenzip,
+        dry_run=bool(args.test),
+        force=bool(args.force),
+    )
+    if args.json:
+        _print_json(result)
+    elif result.get("dry_run"):
+        print(f"Bundle test OK (nothing extracted): {result['archive']}")
+    else:
+        print(f"Bundle extracted to {result['destination']} ({result['files']} files)")
+    return 0
+
+
+# ---------------------------------------------------------------------------
 # Argument parser
 # ---------------------------------------------------------------------------
 
@@ -421,29 +635,40 @@ def build_parser() -> argparse.ArgumentParser:
         description="LanMigrate: auditable, offline-first workstation migration over the local network.",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
-    roles = parser.add_subparsers(dest="role", required=True, metavar="{server,client}")
+    roles = parser.add_subparsers(dest="role", required=True, metavar="{server,client,recover,certs,bundle}")
 
     # -- server -----------------------------------------------------------
-    sp = roles.add_parser("server", help="source-host commands (catalog, HTTP server, request queue)")
+    sp = roles.add_parser("server", help="source-host commands (catalog, HTTP server, request queue, inbox)")
     ssub = sp.add_subparsers(dest="command", required=True, metavar="<command>")
 
     p = ssub.add_parser("init", help="create the server data directory and access token")
     _add_data_argument(p)
-    p.add_argument("--port", type=int, default=None, help="HTTP port to store (default 18870)")
+    p.add_argument("--port", type=int, default=None, help="HTTP(S) port to store (default 18870)")
+    p.add_argument("--tls-cert", default=None, help="TLS certificate chain PEM (enables HTTPS for serve/connection)")
+    p.add_argument("--tls-key", default=None, help="TLS private key PEM (keep private)")
+    p.add_argument("--no-tls", action="store_true", help="remove stored TLS settings (plain HTTP)")
     p.set_defaults(func=cmd_server_init)
 
     p = ssub.add_parser("connection", help="print an LMG1-... connection code (contains the token)")
     _add_data_argument(p)
     p.add_argument("--host", required=True, help="source LAN address the destination can reach, e.g. 192.168.50.10")
+    p.add_argument("--https", action="store_true", help="emit an https:// URL even if TLS is not stored in config")
     p.set_defaults(func=cmd_server_connection)
 
-    p = ssub.add_parser("serve", help="start the HTTP API and UDP discovery responder")
+    p = ssub.add_parser("serve", help="start the HTTP(S) API and UDP discovery responder")
     _add_data_argument(p)
     p.add_argument("--host", default=DEFAULT_HOST, help="address to bind (default 0.0.0.0; use 127.0.0.1 for local tests)")
-    p.add_argument("--port", type=int, default=None, help="HTTP port (default: value stored by init, 18870)")
+    p.add_argument("--port", type=int, default=None, help="HTTP(S) port (default: value stored by init, 18870)")
     p.add_argument("--discovery-port", type=int, default=None, help=f"UDP discovery port (default {DEFAULT_DISCOVERY_PORT})")
     p.add_argument("--no-discovery", action="store_true", help="disable the UDP discovery responder")
+    p.add_argument("--tls-cert", default=None, help="TLS certificate chain PEM (one-off override; enables HTTPS)")
+    p.add_argument("--tls-key", default=None, help="TLS private key PEM (one-off override; keep private)")
     p.set_defaults(func=cmd_server_serve)
+
+    p = ssub.add_parser("inbox", help="list files uploaded by clients to the server inbox")
+    _add_data_argument(p)
+    p.add_argument("--json", action="store_true", help="print JSON")
+    p.set_defaults(func=cmd_server_inbox)
 
     p = ssub.add_parser("add", help="add a file to the curated catalog (hashes it on the source host)")
     _add_data_argument(p)
@@ -483,12 +708,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_server_reply)
 
     # -- client -----------------------------------------------------------
-    cp = roles.add_parser("client", help="destination-host commands (configure, list, get, request, await, watch)")
+    cp = roles.add_parser("client", help="destination-host commands (configure, list, get, upload, request, await, watch)")
     csub = cp.add_subparsers(dest="command", required=True, metavar="<command>")
 
     p = csub.add_parser("configure", help="save the connection code as a local client configuration")
     p.add_argument("--code", default=None, help="LMG1-... connection code (or set LANMIGRATE_CODE)")
     p.add_argument("--url", default=None, help="override the server URL embedded in the code")
+    p.add_argument("--ca", default=None, help="CA certificate PEM for HTTPS (certificate pinning; saved in the client config)")
     _add_config_argument(p)
     p.add_argument("--no-test", action="store_true", help="save without testing the connection first")
     p.set_defaults(func=cmd_client_configure)
@@ -512,6 +738,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--force", action="store_true", help="replace an existing destination file with different content")
     p.add_argument("--quiet", action="store_true", help="suppress progress messages")
     p.set_defaults(func=cmd_client_get)
+
+    p = csub.add_parser("upload", help="upload a local file to the server inbox (PUT /api/inbox/<name>)")
+    _add_config_argument(p)
+    p.add_argument("path", help="local file to upload")
+    p.add_argument("--name", default=None, help="name stored in the server inbox (default: source file name)")
+    p.add_argument("--overwrite", action="store_true", help="replace an existing inbox file with the same name")
+    p.add_argument("--quiet", action="store_true", help="suppress progress messages")
+    p.add_argument("--json", action="store_true", help="print the server response as JSON")
+    p.set_defaults(func=cmd_client_upload)
 
     p = csub.add_parser("request", help="create a request for the source-side operator or agent")
     _add_config_argument(p)
@@ -543,6 +778,65 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--target", default="255.255.255.255", help="broadcast or unicast target (default 255.255.255.255)")
     p.add_argument("--json", action="store_true", help="print JSON")
     p.set_defaults(func=cmd_client_discover)
+
+    # -- recover (long-path aware, non-destructive recovery) --------------
+    rp = roles.add_parser(
+        "recover",
+        help="recover files missing after a failed extraction (long paths, SHA-256, dry-run, report)",
+    )
+    rp.add_argument("--archive", default=None, help="source ZIP archive containing the expected files")
+    rp.add_argument("--source-dir", default=None, help="source directory containing the expected files (instead of --archive)")
+    rp.add_argument("--dest", default=None, help="destination directory to inspect/recover (not created in --dry-run)")
+    rp.add_argument("--manifest", default=None, help="manifest JSON (path, size, sha256); generated from the source if omitted")
+    rp.add_argument("--emit-manifest", default=None, help="write a manifest JSON from the source and exit (no recovery)")
+    rp.add_argument("--dry-run", action="store_true", help="identify missing files and print the plan without writing")
+    rp.add_argument("--report", default=None, help="write the recovery report as JSON to this path")
+    rp.add_argument("--json", action="store_true", help="print the full report JSON to stdout")
+    rp.set_defaults(func=cmd_recover)
+
+    # -- certs (optional TLS certificate helper; needs 'cryptography') ----
+    kp = roles.add_parser("certs", help="optional TLS certificate helper (local CA + server certificate)")
+    ksub = kp.add_subparsers(dest="command", required=True, metavar="<command>")
+    p = ksub.add_parser("create", help="create a local CA and a server certificate/key pair (PEM)")
+    p.add_argument("--out", required=True, help="output directory for ca.crt/ca.key/server.crt/server.key")
+    p.add_argument("--ip", action="append", default=[], help="IP SAN to include (repeatable; 127.0.0.1 is always included)")
+    p.add_argument("--dns", action="append", default=[], help="DNS SAN to include (repeatable; hostname/localhost always included)")
+    p.add_argument("--common-name", default=None, help="certificate common name (default: this machine's hostname)")
+    p.add_argument("--force", action="store_true", help="overwrite existing certificate files")
+    p.add_argument("--json", action="store_true", help="print JSON")
+    p.set_defaults(func=cmd_certs_create)
+
+    # -- bundle (optional: AES-256 7z with a token-derived key; needs 7z CLI) --
+    bp = roles.add_parser("bundle", help="optional encrypted 7z bundles (AES-256, key derived from the LanMigrate token)")
+    bsub = bp.add_subparsers(dest="command", required=True, metavar="<command>")
+
+    def _add_bundle_config(p):
+        p.add_argument("--config", default=None, help="client config or server config.json holding the token (key source)")
+        p.add_argument("--data", default=None, help="server data directory (uses <data>/config.json as the key source)")
+        p.add_argument("--sevenzip", default=None, help="path to the 7z executable (default: auto-detect)")
+
+    p = bsub.add_parser("pack", help="create an AES-256 7z bundle (encrypted headers) from a file or directory")
+    _add_bundle_config(p)
+    p.add_argument("source", help="file or directory to pack")
+    p.add_argument("archive", help="output .7z path")
+    p.add_argument("--force", action="store_true", help="overwrite an existing archive")
+    p.add_argument("--json", action="store_true", help="print JSON")
+    p.set_defaults(func=cmd_bundle_pack)
+
+    p = bsub.add_parser("list", help="test and list an encrypted bundle (needs the matching token config)")
+    _add_bundle_config(p)
+    p.add_argument("archive", help=".7z bundle path")
+    p.add_argument("--json", action="store_true", help="print JSON")
+    p.set_defaults(func=cmd_bundle_list)
+
+    p = bsub.add_parser("unpack", help="test or extract an encrypted bundle into a destination directory")
+    _add_bundle_config(p)
+    p.add_argument("archive", help=".7z bundle path")
+    p.add_argument("dest", help="destination directory")
+    p.add_argument("--test", action="store_true", help="only test integrity/key; extract nothing")
+    p.add_argument("--force", action="store_true", help="extract into a non-empty destination")
+    p.add_argument("--json", action="store_true", help="print JSON")
+    p.set_defaults(func=cmd_bundle_unpack)
 
     return parser
 

@@ -12,6 +12,7 @@ import json
 import os
 import re
 import socket
+import ssl
 import sys
 import tempfile
 import unicodedata
@@ -19,7 +20,7 @@ import urllib.parse
 from pathlib import Path
 
 SERVICE = "lanmigrate"
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 
 DEFAULT_PORT = 18870
 DEFAULT_DISCOVERY_PORT = 18871
@@ -31,6 +32,7 @@ MAX_MESSAGE_BYTES = 16 * 1024
 MAX_BODY_BYTES = 64 * 1024
 HASH_CHUNK = 1024 * 1024
 DOWNLOAD_CHUNK = 256 * 1024
+MAX_UPLOAD_BYTES = 1024 * 1024 * 1024
 
 RESOURCE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 REQUEST_ID_RE = re.compile(r"^req-\d{8}-\d{6}-[0-9a-f]{4}$")
@@ -256,3 +258,38 @@ def free_port(host: str = "127.0.0.1") -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind((host, 0))
         return sock.getsockname()[1]
+
+
+def create_server_ssl_context(certfile, keyfile) -> ssl.SSLContext:
+    """Build a TLS 1.2+ server context from a PEM certificate chain and key."""
+    cfg_path = Path(certfile).expanduser()
+    key_path = Path(keyfile).expanduser()
+    if not cfg_path.is_file():
+        raise ValidationError(f"TLS certificate not found: {cfg_path}")
+    if not key_path.is_file():
+        raise ValidationError(f"TLS private key not found: {key_path}")
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    try:
+        ctx.load_cert_chain(certfile=str(cfg_path), keyfile=str(key_path))
+    except (ssl.SSLError, OSError) as exc:
+        raise ValidationError(f"cannot load TLS certificate/key: {exc}") from exc
+    return ctx
+
+
+def create_client_ssl_context(cafile=None) -> ssl.SSLContext:
+    """Build a TLS client context, optionally trusting only a specific CA file."""
+    try:
+        if cafile:
+            ca_path = Path(cafile).expanduser()
+            if not ca_path.is_file():
+                raise ValidationError(f"CA certificate file not found: {ca_path}")
+            ctx = ssl.create_default_context(cafile=str(ca_path))
+        else:
+            ctx = ssl.create_default_context()
+    except ValidationError:
+        raise
+    except (ssl.SSLError, OSError) as exc:
+        raise ValidationError(f"cannot load CA certificate: {exc}") from exc
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    return ctx

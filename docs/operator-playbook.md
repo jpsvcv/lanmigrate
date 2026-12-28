@@ -88,7 +88,7 @@ Deliverable: `inventory.md` plus manifests (package lists, extension lists, task
 | Secrets, keys, API tokens, session exports | One 7z AES-256 archive (encrypted headers) added to the catalog | Passphrase out of band; nothing secret in the catalog or messages |
 | Container platform data | Whole data disk image restored with the platform tooling | Usually faster and more faithful than hundreds of object exports |
 | Browser profiles, DPAPI-bound app state, password stores | Manual sign-in / vendor import | Not portable or unsafe to copy |
-| Large user document/download trees | `robocopy`/`rsync` or cloud sync already in place | Handle long paths (> 260 chars) explicitly |
+| Large user document/download trees | `robocopy`/`rsync` or cloud sync already in place | Handle long paths (> 260 chars) explicitly; `lanmigrate recover` repairs missing files from a ZIP/source tree without overwriting (see [recovery.md](recovery.md)) |
 | Very large files already on a disk readable by the destination | Copy directly, or catalog for checksum evidence | Catalog hash adds time proportional to size |
 
 Conventions:
@@ -125,6 +125,11 @@ python -m lanmigrate server add "D:\migration\out\secrets-migration.7z" `
 
 # 5. Review
 python -m lanmigrate server list --data "D:\migration\server-data"
+
+# Optional (recommended on untrusted networks): enable native TLS
+pip install "lanmigrate[tls]"          # only needed for the certs helper
+python -m lanmigrate certs create --out "D:\migration\tls" --ip 192.168.50.10 --dns WS-OLD-01
+python -m lanmigrate server init --tls-cert "D:\migration\tls\server-fullchain.crt" --tls-key "D:\migration\tls\server.key" --data "D:\migration\server-data"
 ```
 
 Checks:
@@ -133,7 +138,7 @@ Checks:
 - [ ] Each `sha256` and `size` looks right; `available` is `yes`.
 - [ ] Large resources are referenced in place, not copied, unless intentionally stored.
 - [ ] The staging folder for plain secrets (before archiving) is removed or locked once the archive is created and verified.
-- [ ] `config.json` is not inside a synced/shared folder.
+- [ ] `config.json` is not inside a synced/shared folder; TLS keys (`*.key`, `ca.key`) are stored outside the repository and shared only as `ca.crt`.
 
 ## Phase 4 — Start the server and transfer to the destination
 
@@ -157,15 +162,23 @@ python -m lanmigrate server serve --data "D:\migration\server-data"
 Destination:
 
 ```powershell
-python -m lanmigrate client discover                    # optional
+python -m lanmigrate client discover                    # optional (prints https:// when the server uses TLS)
 python -m lanmigrate client configure --code "LMG1-..."  # saves %LOCALAPPDATA%\LanMigrate\client.json
+# With native TLS, give the destination the CA certificate (copy ca.crt over a trusted channel):
+python -m lanmigrate client configure --code "LMG1-..." --ca "C:\Migration\tls\ca.crt"
 python -m lanmigrate client ping
 python -m lanmigrate client list
 
 python -m lanmigrate client get app-config --dest "C:\Migration\incoming"
 python -m lanmigrate client get mail-archive --dest "D:\Migration\incoming"
 python -m lanmigrate client get secrets-bundle --dest "C:\Migration\incoming"
+
+# Optional: send a file from the destination to the server inbox (authenticated, checksum-verified)
+python -m lanmigrate client upload "C:\Migration\out\handover-notes.zip"
+python -m lanmigrate client upload "C:\Migration\out\extra-config.zip" --name extra-config.zip
 ```
+
+On the source, list received uploads with `python -m lanmigrate server inbox --data "D:\migration\server-data"`. Inbox files are not added to the catalog automatically.
 
 Rules:
 
@@ -174,12 +187,38 @@ Rules:
 - If the destination file already exists with different content, stop and decide; `--force` is deliberate.
 - Large archives: verify the hash and test their integrity with the owning application (7-Zip "Test", container platform mount check, mail client open) before relying on them.
 - Do not put connection codes or passphrases into the transfer log.
+- Uploads are not idempotent: a second upload with the same inbox name returns HTTP 409 unless `--overwrite` is passed. Check `server inbox` before uploading.
 
 Checks:
 
 - [ ] Every planned resource is present on the destination with `Verified and saved`.
 - [ ] Downloaded `secrets-bundle` matches the recorded SHA-256.
 - [ ] The destination has free space for extraction/installation afterwards.
+- [ ] If native TLS is used: `client configure --ca ...` succeeded, discovery shows `https://`, and the CA fingerprint matches the one printed by `certs create`.
+- [ ] Any `client upload` result shows the expected size and SHA-256; the source confirms with `server inbox`.
+
+### Recovering files missing after an extraction (Windows long paths)
+
+If a ZIP or folder copy left files behind (for example because of the 260-character path limit), recover them with the dedicated command — never by re-extracting over the destination:
+
+```powershell
+# 1. Plan: nothing is written, the destination is not even created
+python -m lanmigrate recover --archive "D:\migration\staging\docs-archive.zip" `
+  --dest "D:\migration\restore\docs" --dry-run --report "D:\migration\reports\docs-plan.json"
+
+# 2. Recover only the missing files (existing files are verified or reported as conflicts, never overwritten)
+python -m lanmigrate recover --archive "D:\migration\staging\docs-archive.zip" `
+  --dest "D:\migration\restore\docs" --report "D:\migration\reports\docs-recovery.json"
+
+# 3. Verify: exit code 0 means every expected file is present_verified; exit code 3 means residual issues
+python -m lanmigrate recover --archive "D:\migration\staging\docs-archive.zip" `
+  --dest "D:\migration\restore\docs" --dry-run --json
+```
+
+- The manifest (path, size, SHA-256) is generated from the archive (or `--source-dir`) unless `--manifest` is supplied; `--emit-manifest` saves it for reuse.
+- `conflict_mismatch` means the destination file differs from the source and was left untouched — decide manually which copy is authoritative.
+- `missing_unrecoverable` means the archive/source does not contain the file listed in the manifest: check that the right source was supplied.
+- Keep the JSON report as evidence in the migration record. See [recovery.md](recovery.md) for all statuses and exit codes.
 
 ## Phase 5 — Install and restore (destination)
 
@@ -333,4 +372,9 @@ python -m lanmigrate client get app-config --dest "C:\Migration\incoming"
 python -m lanmigrate client request "Question for the source side" --from agent-dest --category agent
 python -m lanmigrate client await req-20260115-143012-7f3a --timeout 600
 python -m lanmigrate client watch --timeout 1800 --interval 3
+python -m lanmigrate client upload "C:\Migration\out\handover-notes.zip" --json
+
+# RECOVERY (any machine, offline)
+python -m lanmigrate recover --archive "D:\migration\staging\docs-archive.zip" --dest "D:\migration\restore\docs" --dry-run
+python -m lanmigrate recover --archive "D:\migration\staging\docs-archive.zip" --dest "D:\migration\restore\docs" --report "D:\migration\reports\docs-recovery.json"
 ```

@@ -5,10 +5,18 @@ This document is the reference for the HTTP API, the `LMG1-` connection code, UD
 ## Transport
 
 - **HTTP/1.1** over TCP, default port **18870**.
+- **Optional native TLS** (HTTPS) on the same port when the server is started with a certificate chain and private key (see [TLS](#tls)). Minimum version **TLS 1.2**. The wire protocol is identical over HTTP and HTTPS.
 - **UDP** default port **18871** for optional discovery.
-- Base URL: `http://<source-host>:<port>` (no trailing slash).
+- Base URL: `http://<source-host>:<port>` or `https://<source-host>:<port>` (no trailing slash).
 - All request and response bodies are UTF-8. JSON responses use `Content-Type: application/json; charset=utf-8`.
 - No cookies, no sessions, no compression.
+
+### TLS
+
+- The server wraps its listening socket with `ssl.SSLContext(PROTOCOL_TLS_SERVER)` (TLS 1.2+) when `--tls-cert` and `--tls-key` are given to `server serve`, or when they were stored by `server init`.
+- In TLS mode `server connection` emits an `https://` URL, and the UDP discovery reply includes `"tls": true` so `client discover` prints `https://` URLs.
+- Clients verify the server certificate and hostname against the system trust store, or against the single CA certificate configured with `client configure --ca <PEM>` (stored as `ca` in the client configuration). With `--ca`, only certificates issued by that CA are accepted; self-signed or other-CA certificates are rejected even if they are otherwise valid. A custom port or IP must appear in the server certificate's Subject Alternative Names (the `certs create --ip`/`--dns` helper adds them).
+- The token is still sent as a bearer header; TLS protects it (and file contents) from LAN eavesdropping. TLS does not replace the token.
 
 ## Authentication
 
@@ -78,14 +86,16 @@ Error messages never include stack traces, tokens or local file paths.
 | GET | `/api/catalog` | yes | List all catalog resources (refreshes changed files) |
 | GET | `/api/catalog/{id}` | yes | Metadata for one resource (refreshes it) |
 | GET | `/api/catalog/{id}/download` | yes | Download bytes, with optional single `Range` |
+| GET | `/api/inbox` | yes | List files uploaded to the server inbox |
+| PUT | `/api/inbox/{name}` | yes | Upload one file to the server inbox (optional `?overwrite=1`) |
 | GET | `/api/requests?status=pending\|answered\|all` | yes | List requests (default `pending`), oldest first |
 | POST | `/api/requests` | yes | Create a pending request |
 | GET | `/api/requests/{request_id}` | yes | Fetch one request including reply |
 | POST | `/api/requests/{request_id}/reply` | yes | Answer a request |
 
-`id` and `request_id` are URL-decoded. Resource IDs are matched against stored entries (they are never used to build file paths directly). Request IDs must match `^req-\d{8}-\d{6}-[0-9a-f]{4}$`.
+`id`, `request_id` and the inbox `name` are URL-decoded. Resource IDs are matched against stored entries (they are never used to build file paths directly). Request IDs must match `^req-\d{8}-\d{6}-[0-9a-f]{4}$`. Inbox names are validated as safe single filenames (no path separators, no leading dot, no reserved Windows names, at most 200 characters).
 
-Methods other than `GET` and `POST` receive **405** with `Allow: GET, POST`:
+Methods other than `GET`, `POST` and `PUT` receive **405** with `Allow: GET, POST, PUT`:
 
 ```json
 {"ok": false, "error": "method not allowed"}
@@ -99,7 +109,7 @@ Response **200**:
 {
   "ok": true,
   "service": "lanmigrate",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "time": "2026-01-15T14:30:12+00:00"
 }
 ```
@@ -114,7 +124,7 @@ Response **200**:
 {
   "ok": true,
   "service": "lanmigrate",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "resources": [
     {
       "id": "app-config",
@@ -196,6 +206,53 @@ Content-Range: bytes */<size>
 ```
 
 Ranges on a zero-byte resource are always 416. A missing/unavailable resource returns **404** JSON (before any file bytes are sent). If the client disconnects mid-stream the server closes the connection cleanly; the `.part` file on the destination keeps whatever was received and can be resumed.
+
+### PUT /api/inbox/{name}
+
+Authenticated upload from the destination (or any client) into the server's inbox
+directory (`<data>/inbox/`). No extra port or service is needed unless the client
+is pushing very large bundles; the normal download direction is unaffected.
+
+Request:
+
+| Header | Required | Meaning |
+|---|---|---|
+| `Content-Length` | yes | Exact number of bytes in the body (at most `MAX_UPLOAD_BYTES`, 1 GiB by default) |
+| `X-Checksum-Sha256` | no | Expected lowercase/uppercase hex SHA-256 of the body; if present it must match or the upload is rejected |
+| `Content-Type` | no | Ignored (the client sends `application/octet-stream`) |
+
+Query: `?overwrite=1` (also `true`/`yes`) allows replacing an existing inbox
+file with the same name.
+
+Behaviour:
+
+- The body is streamed to a hidden temporary file inside the inbox directory,
+  hashed while it is received, and only renamed to `<name>` after the full
+  `Content-Length` arrived and the checksum (when supplied) matched. An
+  interrupted or rejected upload leaves no partial file and never replaces an
+  existing file.
+- Without `?overwrite=1`, an existing file with the same name returns **409**.
+- Unsafe names (`../`, `..%2F`, absolute paths, dotfiles, reserved names, names
+  longer than 200 characters) return **400**.
+- Body larger than the upload limit returns **413**; missing/invalid
+  `Content-Length` returns **400**.
+- `GET /api/inbox` returns `{"ok": true, "files": [{"name", "size", "modified_at"}, ...]}` sorted by name; hidden temporary files are never listed.
+
+Response **201**:
+
+```json
+{
+  "ok": true,
+  "name": "handover-notes.zip",
+  "size": 12345,
+  "sha256": "…64 lowercase hex characters…",
+  "overwritten": false
+}
+```
+
+The CLI command is `lanmigrate client upload <path> [--name NAME] [--overwrite] [--quiet] [--json]`; the server side lists received files with `lanmigrate server inbox [--json]`. Uploads are stored as-is and are **not** automatically added to the catalog.
+
+> Security note: a token holder can write files into the inbox (by design). Keep the inbox directory out of the catalog and treat received files like any other untrusted input until verified and reviewed. Use TLS on untrusted networks; see [security-model.md](security-model.md).
 
 ### POST /api/requests
 
@@ -284,13 +341,14 @@ The `lanmigrate client watch` command polls `GET /api/requests?status=pending`; 
 | Code | When | Body |
 |---|---|---|
 | 200 | Successful GET / reply | JSON |
-| 201 | Request created | JSON |
+| 201 | Request created / inbox upload stored | JSON |
 | 206 | Partial download | File bytes |
-| 400 | Validation error, malformed JSON, invalid query parameter | JSON `{"ok": false, "error": "..."}` |
+| 400 | Validation error, malformed JSON, invalid query parameter, bad upload name/checksum | JSON `{"ok": false, "error": "..."}` |
 | 401 | Missing/invalid token | JSON; `WWW-Authenticate: Bearer realm="lanmigrate"` |
 | 404 | Unknown endpoint, resource, request, or unavailable file | JSON |
-| 405 | HTTP method other than GET/POST | JSON; `Allow: GET, POST` |
-| 413 | Request body larger than 64 KiB | JSON; connection closed |
+| 405 | HTTP method other than GET/POST/PUT | JSON; `Allow: GET, POST, PUT` |
+| 409 | Inbox file already exists and `overwrite` was not requested | JSON |
+| 413 | Request body larger than 64 KiB, or upload larger than the upload limit | JSON; connection closed |
 | 416 | Invalid/unsatisfiable `Range` | Empty; `Content-Range: bytes */<size>` |
 | 500 | Unexpected server error (details in `server.log`) | JSON `{"ok": false, "error": "internal server error"}` |
 
@@ -306,11 +364,12 @@ The `lanmigrate client watch` command polls `GET /api/requests?status=pending`; 
 - Reply datagram (server → sender address):
 
   ```json
-  {"service":"lanmigrate","version":"1.0.0","port":18870}
+  {"service":"lanmigrate","version":"1.1.0","port":18870,"tls":false}
   ```
 
-- Datagrams that do not match the magic are ignored. The reply contains only the service name, version and HTTP port — no host name, catalog or token.
-- The `discover` CLI collects replies until `--timeout` (default 3 s), de-duplicates by `http://<address>:<port>` and prints them sorted. Exit code **3** if none replied.
+- Datagrams that do not match the magic are ignored. The reply contains only the service name, version, HTTP(S) port and whether the server speaks TLS — no host name, catalog or token.
+- The `discover` CLI collects replies until `--timeout` (default 3 s), de-duplicates by `<scheme>://<address>:<port>` (`https` when `"tls": true`, otherwise `http`), and prints them sorted. The `--json` output includes a `tls` boolean per result. Exit code **3** if none replied.
+- Clients older than 1.1.0 ignore the extra `tls` field and would try plain HTTP against a TLS server; upgrade clients together with servers when enabling TLS.
 - Discovery is unauthenticated by design (it reveals only that a LanMigrate server is present and its port). Use `--no-discovery` if even that is undesirable.
 
 ## Limits
@@ -318,7 +377,10 @@ The `lanmigrate client watch` command polls `GET /api/requests?status=pending`; 
 | Limit | Value |
 |---|---|
 | Request/reply message | 16 KiB UTF-8 |
-| HTTP request body | 64 KiB |
+| JSON request body (requests/replies) | 64 KiB |
+| Inbox upload | 1 GiB by default (`MAX_UPLOAD_BYTES` in `common.py`) |
+| Inbox file name | safe Windows-compatible basename, at most 200 characters |
+| TLS | TLS 1.2 minimum; PEM certificate chain + private key |
 | Sender label | 80 characters |
 | Category | slug of at most 32 characters |
 | Description | 2000 characters |
@@ -331,6 +393,6 @@ The `lanmigrate client watch` command polls `GET /api/requests?status=pending`; 
 
 ## Versioning and compatibility
 
-- The service identifier is `lanmigrate`; the protocol version matches the package version (`1.0.0` in this release).
+- The service identifier is `lanmigrate`; the protocol version matches the package version (`1.1.0` in this release).
 - `ping` and the catalog response include `service` and `version`. Clients do not currently enforce a version match.
 - Within 1.x, changes are additive: new optional JSON fields, new endpoints, new CLI options. Existing fields keep their meaning. Breaking changes require a major version and a new document revision.

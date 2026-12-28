@@ -2,9 +2,9 @@
 
 **Auditable, offline-first workstation migration over your local network.**
 
-LanMigrate is a small, dependency-free toolkit for moving selected files, configuration bundles and large archives from one Windows workstation to another over a trusted LAN — with a curated catalog, SHA-256 verification, resumable downloads, a simple request/reply channel for operator or agent hand-offs, and a migration playbook distilled from a real two-machine migration.
+LanMigrate is a small toolkit for moving selected files, configuration bundles and large archives from one Windows workstation to another over a trusted LAN — with a curated catalog, SHA-256 verification, resumable downloads, a simple request/reply channel for operator or agent hand-offs, and a migration playbook distilled from a real two-machine migration. Version 1.1.0 adds **optional native TLS/HTTPS**, **authenticated inbox uploads**, an optional **token-derived encrypted bundle** helper, and a **long-path recovery utility** (`lanmigrate recover`) for files a Windows extraction left behind.
 
-Nothing leaves your network. There is no cloud service, no account, no telemetry and no third-party Python package.
+Nothing leaves your network. There is no cloud service, no account and no telemetry. The core runs on the Python standard library alone; `cryptography` (for `certs create`) and the 7-Zip CLI (for `bundle`) are optional tools, clearly marked below.
 
 ---
 
@@ -21,8 +21,10 @@ Nothing leaves your network. There is no cloud service, no account, no telemetry
   - [1. On the source workstation: build the catalog and start serving](#1-on-the-source-workstation-build-the-catalog-and-start-serving)
   - [2. On the destination workstation: connect, list and download](#2-on-the-destination-workstation-connect-list-and-download)
   - [3. Operator / agent hand-offs with requests and replies](#3-operator--agent-hand-offs-with-requests-and-replies)
-  - [4. Secrets: encrypted bundles only](#4-secrets-encrypted-bundles-only)
-  - [5. Verify and close](#5-verify-and-close)
+  - [4. Optional: native TLS (HTTPS) and inbox uploads](#4-optional-native-tls-https-and-inbox-uploads)
+  - [5. Secrets: encrypted bundles only](#5-secrets-encrypted-bundles-only)
+  - [6. Recover files missing after an extraction (long paths)](#6-recover-files-missing-after-an-extraction-long-paths)
+  - [7. Verify and close](#7-verify-and-close)
 - [Command reference](#command-reference)
 - [How verification works](#how-verification-works)
 - [Security model at a glance](#security-model-at-a-glance)
@@ -69,7 +71,7 @@ The architecture in this repository is the generalized version of the transport 
 | Local model runtime | **2 / 2** model tags validated |
 | Container platform | Whole data-disk image (~84 GiB) restored in one piece; **51 containers, 77 images, 43 volumes and 30 networks** preserved; 12 containers came back after boot; an application stack with database, API and web tiers reported healthy |
 | Mail archives | **35.9 GB** and **27.6 MB** archives validated by size and SHA-256 |
-| Files | **737** downloaded files transferred; long paths (> 260 characters) surfaced as the main residual gap (~170 Markdown documents needed special handling) |
+| Files | **737** downloaded files transferred; long paths (> 260 characters) surfaced as the main residual gap (~170 Markdown documents needed special handling). Follow-up in v1.1.0: `lanmigrate recover` addresses this gap for future runs (see [docs/recovery.md](docs/recovery.md)); it does **not** by itself prove those specific ~170 files were recovered |
 | Secrets | SSH keys, terminal-profile exports, editor/agent session data and API keys packed in a **74.9 MB 7z AES-256 archive** (encrypted headers); passphrase kept off the catalog and out of chat |
 | Assistant session merge | Source database had **8 projects / 12 sessions / 2,529 messages / 5,295 parts**; merged into the destination database with `INSERT OR IGNORE` after a backup → **11 projects / 14 sessions / 2,866 messages / 5,876 parts**, integrity check `ok` |
 | AI-assistant continuity audit | Read-only archive: **1,076 conversations, 45 projects**. Destination app showed **43 projects**; **4 sample conversations** confirmed; 2 archive-only projects classified as historical. No messages sent; no cookies, tokens or AppData copied |
@@ -89,45 +91,52 @@ The full anonymized narrative, including what failed and why, is in [docs/case-s
 - **Request/reply hand-off queue** — the destination can create a request and wait for an answer; the source lists pending requests and replies. A `watch` command prints new requests exactly once, with local deduplication.
 - **Sensitive-name guard** — files whose names look like credentials (`id_rsa`, `.env`, `Cookies`, `Login Data`, `token`, `*.kdbx`, `*.pem`, …) are refused by the catalog unless explicitly overridden. Secrets are meant to travel inside an AES-256 encrypted archive.
 - **Single-file connection code** — `LMG1-...` carries the server URL and token for a one-step client setup (and is treated as a secret).
-- **Standard library only** — Python 3.10+, no pip dependencies, no build step, no service to install.
-- **Cross-platform CLI, Windows-first** — works on Windows, macOS and Linux; defaults keep server data and client configuration outside the repository.
+- **Optional native TLS/HTTPS** *(1.1.0)* — `server init/serve --tls-cert ... --tls-key ...` wraps the API in TLS 1.2+ using only the standard-library `ssl` module. Clients can pin a local CA with `client configure --ca ca.crt`; discovery reports the scheme. An optional `certs create` helper generates a local CA and server certificate (needs the optional `cryptography` package).
+- **Authenticated inbox uploads** *(1.1.0)* — `client upload` streams a file to the server's inbox (`PUT /api/inbox/<name>`) on the same port and token: hidden temp file, atomic rename, 1 GiB default limit, conflict protection (409 unless `--overwrite`), optional SHA-256 verification, safe filename validation. `server inbox` lists received files.
+- **Long-path recovery utility** *(1.1.0)* — `lanmigrate recover` finds files missing from a destination after a failed extraction, uses Windows extended-length paths (`\\?\`), extracts only what is missing without ever overwriting existing files, verifies size + SHA-256, supports `--dry-run` and writes a JSON recovery report.
+- **Token-derived encrypted bundles** *(1.1.0, optional)* — `lanmigrate bundle pack|list|unpack` creates AES-256 7z archives with encrypted headers whose password is derived from the shared token (PBKDF2-HMAC-SHA256); requires the 7-Zip CLI.
+- **Standard-library core** — Python 3.10+ and no required pip dependencies for the server, client, TLS transport and recovery. Only the optional `certs` helper needs `cryptography` (`pip install 'lanmigrate[tls]'`) and `bundle` needs 7-Zip.
+- **Cross-platform CLI, Windows-first** — works on Windows, macOS and Linux; defaults keep server data and client configuration outside the repository. The recovery utility's extended-length paths apply to Windows; elsewhere it uses ordinary paths.
 
 ## How it works
 
 ```mermaid
 flowchart LR
     subgraph SRC["Source workstation (old PC)"]
-        A["server CLI<br/>init · add · connection · reply"]
+        A["server CLI<br/>init · add · connection · reply · inbox"]
         C[("catalog.json")]
         R[("requests/")]
-        H["HTTP API :18870<br/>Bearer token · Range"]
-        U["UDP responder :18871"]
+        I[("inbox/<br/>client uploads")]
+        H["HTTP(S) API :18870<br/>Bearer token · Range · PUT inbox"]
+        U["UDP responder :18871<br/>port + tls flag"]
         F[("Curated files<br/>in place or copied")]
         A --> C
         A --> R
+        A --> I
         H --> C
         H --> R
+        H --> I
         H --> F
-        U -. "answers HTTP port" .-> H
+        U -. "answers HTTP(S) port" .-> H
     end
 
     subgraph DST["Destination workstation (new PC)"]
-        B["client CLI<br/>configure · ping · list · get"]
+        B["client CLI<br/>configure · ping · list · get · upload"]
         W["client watch / await<br/>operator or agent loop"]
         O[("downloads/<br/>.part → verified file")]
         B --> O
     end
 
-    B -- "HTTP over trusted LAN" --> H
+    B -- "HTTP(S) over trusted LAN" --> H
     W -- "requests / replies" --> H
     W -. "UDP broadcast probe" .-> U
 ```
 
 1. **Curate (source).** Files are added to a catalog stored in a data directory owned by the source host. The file is hashed once when added. By default the catalog references the file where it lives (`--copy` stores a copy inside the data directory instead).
-2. **Serve (source).** `server serve` exposes a small JSON API and the download endpoint, plus an optional UDP discovery responder. A token generated on first run protects every API call.
-3. **Connect (destination).** The operator generates an `LMG1-...` connection code on the source and enters it on the destination (or passes the URL and token separately via the code). The client configuration is stored outside the repository.
-4. **Transfer (destination).** `client get` downloads into a `.part` file, resumes from the current offset when one exists, and renames the file only after size and SHA-256 match the catalog.
-5. **Coordinate.** When a decision or a manual step is needed, the destination creates a request, and the source operator or agent answers it. `client await` waits for the reply; `client watch` prints new pending requests once each.
+2. **Serve (source).** `server serve` exposes a small JSON API and the download endpoint, plus an optional UDP discovery responder. A token generated on first run protects every API call. With `--tls-cert`/`--tls-key` (or the `server init` equivalent) the same endpoint speaks HTTPS.
+3. **Connect (destination).** The operator generates an `LMG1-...` connection code on the source and enters it on the destination (or passes the URL and token separately via the code). The client configuration is stored outside the repository. With HTTPS, `--ca ca.crt` pins the local CA.
+4. **Transfer (destination).** `client get` downloads into a `.part` file, resumes from the current offset when one exists, and renames the file only after size and SHA-256 match the catalog. In the other direction, `client upload` sends a file with a SHA-256 header to the server inbox (`PUT /api/inbox/<name>`), where it is verified and renamed atomically.
+5. **Coordinate.** When a decision or a manual step is needed, the destination creates a request, and the source operator or agent answers it. `client await` waits for the reply; `client watch` prints new pending requests once each. The request queue remains available over HTTPS.
 
 The wire protocol is documented in [docs/protocol.md](docs/protocol.md); design decisions and data layout are in [docs/architecture.md](docs/architecture.md).
 
@@ -135,12 +144,13 @@ The wire protocol is documented in [docs/protocol.md](docs/protocol.md); design 
 
 - **Python 3.10 or newer** on both workstations (tested on Python 3.12 / Windows 11).
 - **A trusted local network** both machines can reach (same subnet or routed LAN). Discovery requires broadcast on UDP port 18871; direct connection by IP does not.
-- Optional: **7-Zip 23+** on both ends if you stage secrets in AES-256 archives (recommended, not bundled).
+- Optional: **7-Zip 23+** on both ends if you stage secrets in AES-256 archives (recommended, not bundled) or use `lanmigrate bundle`.
+- Optional: **`cryptography` 41+** (`pip install 'lanmigrate[tls]'`) only if you want to generate certificates with `lanmigrate certs create`. The server and client use the standard-library `ssl` module with any PEM certificate chain and key you provide; without certificates everything runs over plain HTTP.
 - No administrator rights are needed for LanMigrate itself. Allowing the port through Windows Firewall is a separate, optional administrator step.
 
 ## Installation
 
-LanMigrate is a pure-Python package with no runtime dependencies.
+LanMigrate's core is pure Python with no required runtime dependencies. Optional extras are installed only when needed.
 
 ```powershell
 git clone <this-repository-url> lanmigrate
@@ -152,6 +162,9 @@ python -m lanmigrate --version
 # Option B - install the `lanmigrate` command in an isolated environment:
 pipx install .        # or: py -m pip install --user .
 lanmigrate --version
+
+# Optional: certificate-generation helper (`lanmigrate certs create`)
+pip install "lanmigrate[tls]"    # or, from the checkout: pip install ".[tls]"
 ```
 
 The examples below use `python -m lanmigrate` so they work from a fresh checkout. If you installed the package, replace it with `lanmigrate`.
@@ -243,7 +256,7 @@ Start the server and leave it running during the migration:
 
 ```powershell
 python -m lanmigrate server serve --data "D:\migration\server-data"
-# LanMigrate 1.0.0 serving D:\migration\server-data
+# LanMigrate 1.1.0 serving D:\migration\server-data
 #   HTTP API:  http://0.0.0.0:18870
 #   Discovery: UDP 18871 (LAN broadcast)
 ```
@@ -344,7 +357,57 @@ Use `--once` to print unseen pending requests and exit immediately, or `--timeou
 
 A complete worked example, including how to structure status checkpoints and how a destination agent should treat request text as untrusted data, is in [docs/agent-workflow.md](docs/agent-workflow.md).
 
-### 4. Secrets: encrypted bundles only
+### 4. Optional: native TLS (HTTPS) and inbox uploads
+
+These two features are optional. Plain HTTP and one-way downloads work exactly as before if you skip them.
+
+**Native TLS** protects the token, requests, file contents and uploads on the wire, and lets the destination verify it is talking to the right server. Certificates are ordinary PEM files; the server and client use only the standard-library `ssl` module. To generate a local CA and a server certificate with the right IP/hostname entries, install the optional extra once:
+
+```powershell
+pip install "lanmigrate[tls]"      # needs the `cryptography` package
+python -m lanmigrate certs create --out "D:\migration\tls" --ip 192.168.50.10 --dns WS-OLD-01
+# -> ca.crt, ca.key, server.crt, server.key, server-fullchain.crt
+# -> prints the CA SHA-256 fingerprint and validity date
+```
+
+Keep `ca.key`, `server.key` and `server-fullchain.crt` private on the source; copy only `ca.crt` to the destination over a trusted channel and compare its fingerprint with the one printed above. Enable TLS on the server (persisted in `config.json` by `init`, or one-off with `serve`):
+
+```powershell
+python -m lanmigrate server init --data "D:\migration\server-data" `
+  --tls-cert "D:\migration\tls\server-fullchain.crt" --tls-key "D:\migration\tls\server.key"
+
+python -m lanmigrate server connection --host 192.168.50.10 --data "D:\migration\server-data"
+# -> LMG1-... now encodes https://192.168.50.10:18870
+
+python -m lanmigrate server serve --data "D:\migration\server-data"
+#   HTTPS API:  https://0.0.0.0:18870
+#   Discovery: UDP 18871 (LAN broadcast)   (replies include "tls": true)
+```
+
+On the destination, configure the client with the CA certificate:
+
+```powershell
+python -m lanmigrate client discover --json          # shows https://... and "tls": true
+python -m lanmigrate client configure --code "LMG1-..." --ca "C:\Migration\tls\ca.crt"
+```
+
+`--ca` pins that CA in the client configuration (`client.json`): the server certificate must chain to it and match the URL host (IP or DNS name). Re-running `client configure` without `--ca` keeps the previously pinned CA. To return the server to plain HTTP, run `server init --no-tls` and regenerate the connection code. `server serve --tls-cert ... --tls-key ...` can override the stored settings for one run.
+
+**Inbox uploads** let the destination send a file to the source over the same port and token (for example a handover note, a log bundle, or data the destination produced). The server verifies the upload and only then moves it into `<data>/inbox/`; existing files are never replaced unless explicitly requested:
+
+```powershell
+# On the destination: stream a file with a SHA-256 header (progress on stderr)
+python -m lanmigrate client upload "C:\Migration\out\handover-notes.zip" --json
+python -m lanmigrate client upload "C:\Migration\out\extra-config.zip" --name extra-config.zip
+# same name again -> HTTP 409 conflict; add --overwrite only when replacement is intended
+
+# On the source: list what arrived (files are not added to the catalog automatically)
+python -m lanmigrate server inbox --data "D:\migration\server-data"
+```
+
+Limits: 1 GiB per file by default (`MAX_UPLOAD_BYTES`), safe single-filename names (no path separators, no leading dot, no reserved Windows names, at most 200 characters), `Content-Length` required. A body that exceeds the limit gets HTTP 413; a bad name or checksum mismatch gets HTTP 400 and leaves no partial file.
+
+### 5. Secrets: encrypted bundles only
 
 LanMigrate deliberately refuses to catalog files whose names look like credentials. The recommended pattern is:
 
@@ -368,9 +431,51 @@ LanMigrate deliberately refuses to catalog files whose names look like credentia
 
 Keep the passphrase out of the catalog, out of request messages, out of shell history and out of any chat or issue tracker. A passphrase typed into a local terminal prompt is fine; one pasted into a shared log is not. See [docs/security-model.md](docs/security-model.md) for the full model and a list of material that should never be bulk-copied (browser cookies/profiles, DPAPI-bound application data, OS credential stores).
 
-### 5. Verify and close
+**Optional helper: token-derived bundles.** If you already share the LanMigrate token and have 7-Zip installed, `lanmigrate bundle` can derive the archive password from the token instead of prompting for a separate passphrase:
+
+```powershell
+# Source: uses the token in <data>\config.json (or --config <client.json>)
+python -m lanmigrate bundle pack "D:\migration\staging\secrets" "D:\migration\staging\secrets-migration.7z" --data "D:\migration\server-data"
+
+# Destination: test with --test, then extract (refuses a non-empty destination unless --force)
+python -m lanmigrate bundle unpack "C:\Migration\incoming\secrets-migration.7z" "C:\Migration\secrets" --test
+python -m lanmigrate bundle unpack "C:\Migration\incoming\secrets-migration.7z" "C:\Migration\secrets"
+python -m lanmigrate bundle list "C:\Migration\incoming\secrets-migration.7z"
+```
+
+How it works: password = `PBKDF2-HMAC-SHA256(token, "lanmigrate-bundle-v1", 200000 iterations, 32 bytes)` as 64 hex characters; archives use `-t7z -mhe=on` (AES-256 with encrypted headers, so file names are hidden too). **Trade-off:** anyone who obtains the token (including the `LMG1-...` code) can decrypt these bundles, and the derived password appears in local `7z` process arguments while the command runs. For high-value secrets on a shared machine, prefer the manual-passphrase pattern above.
+
+### 6. Recover files missing after an extraction (long paths)
+
+If an extraction or copy left files behind — for example because Windows' 260-character path limit skipped deep Markdown files, as happened in the case study — recover them with `lanmigrate recover` instead of extracting over the destination again. It works offline against a ZIP archive or a plain source directory, uses extended-length paths (`\\?\`) on Windows, extracts **only** the missing files, **never overwrites** existing files, verifies SHA-256 and writes a JSON report. All of this is standard-library code.
+
+```powershell
+# 1. Plan only: writes nothing and does not create the destination
+python -m lanmigrate recover --archive "D:\migration\staging\docs-archive.zip" `
+  --dest "D:\migration\restore\docs" --dry-run --report "D:\migration\reports\docs-plan.json"
+
+# 2. Recover missing files (existing verified files are left alone; conflicts are reported, not overwritten)
+python -m lanmigrate recover --archive "D:\migration\staging\docs-archive.zip" `
+  --dest "D:\migration\restore\docs" --report "D:\migration\reports\docs-recovery.json"
+
+# 3. Verify again in dry-run: exit code 0 means every expected file is present_verified
+python -m lanmigrate recover --archive "D:\migration\staging\docs-archive.zip" `
+  --dest "D:\migration\restore\docs" --dry-run --json
+```
+
+- Without `--manifest`, the expected-files manifest (`path`, `size`, `sha256`) is generated from the archive or `--source-dir`. Save it with `--emit-manifest manifest.json` to reuse the same reference later.
+- Statuses per file: `present_verified`, `missing_recovered`, `missing_would_recover` (dry-run), `conflict_mismatch`, `conflict_not_file`, `missing_unrecoverable`, `missing_failed`, `unsafe_path`.
+- Exit codes: `0` all verified/planned, `3` residual issues remain (read the report), `1` fatal error.
+- Dry-run checks presence and declared size; the real run hashes the source content and verifies each recovered file before and after the atomic rename. A mismatch removes the temporary/mismatched file and reports `missing_failed`.
+- Unsafe manifest paths (absolute, drive letter, `..`, NUL, symlink/junction ancestors) are never written.
+
+The real archive from the case study is not in this repository, so the tool's tests use fictional archives with member paths longer than 260 characters. Building the utility does not by itself prove that the specific ~170 files from that migration were recovered; see [docs/recovery.md](docs/recovery.md) for the full guide and scope note.
+
+### 7. Verify and close
 
 - Every `client get` already verifies size and SHA-256; the output line `Verified and saved: <path>` is your evidence.
+- `client upload` records the size and SHA-256 confirmed by the server; `server inbox --json` lists what arrived.
+- `lanmigrate recover` writes a JSON report with one entry per expected file; keep it with the migration evidence.
 - Run the migration's own acceptance checks (application health checks, a reboot, opening a sample project or conversation, checking a few restored settings).
 - Stop the server with `Ctrl+C` when finished. The catalog and request history remain on disk for audit.
 - Remove any firewall rules you added for the transfer.
@@ -385,7 +490,7 @@ python -m lanmigrate server init --data "D:\migration\server-data" --port 18870
 python -m lanmigrate server connection --host 192.168.50.10 --data "D:\migration\server-data"
 ```
 
-The catalog and requests are kept; a new token is generated and every client must be configured again with the new connection code. Old tokens receive HTTP 401.
+Because `config.json` was deleted above, pass `--tls-cert`/`--tls-key` to `server init` again if the server was using TLS (or leave them out for plain HTTP); when `config.json` still exists, `server init` keeps the stored TLS settings, `--tls-cert`/`--tls-key` replace them and `--no-tls` removes them. The catalog, requests and inbox are kept; a new token is generated and every client must be configured again with the new connection code. Old tokens receive HTTP 401. Re-pack any token-derived `bundle` archives after rotating the token.
 
 ## Command reference
 
@@ -395,36 +500,48 @@ Every command supports `-h` / `--help`. `python -m lanmigrate` can be replaced b
 
 | Command | Purpose | Key options |
 |---|---|---|
-| `server init` | Create the data directory, catalog and access token | `--data DIR`, `--port N` |
-| `server connection` | Print an `LMG1-...` connection code (contains the token) | `--host ADDR` (required), `--data DIR` |
-| `server serve` | Start the HTTP API and UDP discovery responder | `--host ADDR` (default `0.0.0.0`), `--port N`, `--discovery-port N`, `--no-discovery`, `--data DIR` |
+| `server init` | Create the data directory, catalog and access token; optionally enable TLS | `--data DIR`, `--port N`, `--tls-cert PEM`, `--tls-key PEM`, `--no-tls` |
+| `server connection` | Print an `LMG1-...` connection code (contains the token); `https://` when TLS is stored | `--host ADDR` (required), `--https`, `--data DIR` |
+| `server serve` | Start the HTTP(S) API and UDP discovery responder | `--host ADDR` (default `0.0.0.0`), `--port N`, `--discovery-port N`, `--no-discovery`, `--tls-cert PEM`, `--tls-key PEM`, `--data DIR` |
 | `server add PATH` | Hash and add a file to the catalog | `--id ID`, `--name TEXT`, `--description TEXT`, `--category LABEL`, `--copy`, `--allow-sensitive`, `--json`, `--data DIR` |
 | `server list` | List catalog resources; refreshes size/hash when files changed | `--no-refresh`, `--json`, `--data DIR` |
 | `server remove ID` | Remove a resource from the catalog | `--delete-copied`, `--data DIR` |
 | `server requests` | List requests, oldest first | `--status pending\|answered\|all`, `--json`, `--data DIR` |
 | `server reply REQUEST_ID MESSAGE` | Answer a request | `--json`, `--data DIR` |
+| `server inbox` | List files uploaded to the server inbox | `--json`, `--data DIR` |
 
 ### Client commands (destination workstation)
 
 | Command | Purpose | Key options |
 |---|---|---|
-| `client configure` | Validate and save the connection code as a local config | `--code LMG1-...` (or env `LANMIGRATE_CODE`), `--url URL` (override embedded URL), `--no-test`, `--config FILE` |
+| `client configure` | Validate and save the connection code as a local config | `--code LMG1-...` (or env `LANMIGRATE_CODE`), `--url URL` (override embedded URL), `--ca PEM` (pin a CA for HTTPS; stored in config), `--no-test`, `--config FILE` |
 | `client ping` | Check reachability and token validity | `--json`, `--config FILE` |
 | `client list` | List the server catalog | `--json`, `--config FILE` |
 | `client get ID` | Download, resume and verify a resource | `--dest DIR` (default `downloads`), `--output PATH`, `--no-resume`, `--force`, `--quiet`, `--config FILE` |
+| `client upload PATH` | Upload a local file to the server inbox (`PUT /api/inbox/<name>`) | `--name NAME`, `--overwrite`, `--quiet`, `--json`, `--config FILE` |
 | `client request MESSAGE` | Create a pending request | `--from LABEL` / `--sender LABEL`, `--category LABEL`, `--json`, `--config FILE` |
 | `client await REQUEST_ID` | Wait for a request to be answered | `--timeout SECONDS` (default 600; 0 = forever), `--interval SECONDS` (default 3), `--json`, `--config FILE` |
 | `client watch` | Print new pending requests once each | `--interval SECONDS`, `--timeout SECONDS` (default 1800; 0 = forever), `--once`, `--state FILE`, `--config FILE` |
-| `client discover` | Find servers via UDP broadcast/unicast | `--timeout SECONDS` (default 3), `--port N`, `--target ADDR`, `--json` |
+| `client discover` | Find servers via UDP broadcast/unicast; prints `https://` when the server reports TLS | `--timeout SECONDS` (default 3), `--port N`, `--target ADDR`, `--json` |
+
+### Recovery, certificates and bundles (standalone helpers)
+
+| Command | Purpose | Key options |
+|---|---|---|
+| `recover` | Identify and recover missing files without overwriting; long-path aware; SHA-256 verified | `--archive ZIP` or `--source-dir DIR`, `--dest DIR`, `--manifest FILE`, `--emit-manifest FILE`, `--dry-run`, `--report FILE`, `--json` |
+| `certs create` | Generate a local CA + server certificate/key pair in PEM (needs `cryptography`) | `--out DIR` (required), `--ip ADDR` (repeatable), `--dns NAME` (repeatable), `--common-name NAME`, `--force`, `--json` |
+| `bundle pack` | Create an AES-256 7z archive with encrypted headers; password derived from the token (needs 7-Zip) | `source`, `archive`, `--config FILE` or `--data DIR`, `--sevenzip PATH`, `--force`, `--json` |
+| `bundle list` | Test and list an encrypted bundle using the token config | `archive`, `--config FILE` or `--data DIR`, `--sevenzip PATH`, `--json` |
+| `bundle unpack` | Test (`--test`) or extract a bundle (refuses a non-empty destination unless `--force`) | `archive`, `dest`, `--test`, `--force`, `--config FILE` or `--data DIR`, `--sevenzip PATH`, `--json` |
 
 ### Exit codes
 
 | Code | Meaning |
 |---|---|
-| `0` | Success |
-| `1` | Handled error (authentication failure, checksum mismatch, conflicting file, validation error, unreachable server…) |
+| `0` | Success (for `recover`: all expected files verified, or dry-run plan complete) |
+| `1` | Handled error (authentication failure, checksum mismatch, conflicting file, validation error, unreachable server, missing archive/manifest…) |
 | `2` | Invalid command-line usage (from argparse) |
-| `3` | Timeout or empty result: `client await` timed out, `client watch` saw no new requests before its timeout, `client discover` got no replies |
+| `3` | Timeout or empty result: `client await` timed out, `client watch` saw no new requests before its timeout, `client discover` got no replies; for `recover`: residual issues remain (conflicts, unrecoverable, failed or unsafe paths) |
 | `130` | Interrupted with Ctrl+C |
 
 ### Environment variables
@@ -442,14 +559,18 @@ Every command supports `-h` / `--help`. `python -m lanmigrate` can be replaced b
 - **In transit** every download response carries `ETag`, `X-Checksum-Sha256`, `Accept-Ranges: bytes` and `Content-Length`. Byte ranges are single-range only (`bytes=start-end`, `bytes=start-`, `bytes=-suffix`); invalid ranges receive HTTP 416 with `Content-Range: bytes */<size>`.
 - **On the destination** the client writes to `.part`, compares final size and SHA-256 against the metadata, removes bad partial files and only then renames the result. A second `get` for a verified file is a no-op; a conflicting file is refused unless `--force` is used.
 - **Request queue** files are written atomically (`write temp → os.replace`) under per-store locks, so a crash cannot leave half-written JSON.
+- **Uploads (`client upload`)** send `X-Checksum-Sha256`; the server hashes the received bytes, rejects a mismatch with HTTP 400, removes the hidden temp file, and renames to the final inbox name only after the full `Content-Length` arrived and matched. The client also checks the size and SHA-256 echoed by the server.
+- **Recovery (`lanmigrate recover`)** hashes every existing destination file and every recovered file (size + SHA-256) against the manifest before reporting `present_verified`/`missing_recovered`; mismatches are removed or reported as conflicts, never promoted.
 
 ## Security model at a glance
 
-- **Trust boundary:** LanMigrate is designed for a trusted private LAN. HTTP is used **without TLS**; the bearer token and file contents are not encrypted in transit. If your network is not trusted, run LanMigrate over a VPN, an isolated VLAN or a TLS-terminating reverse proxy you control.
-- **Authentication:** a random token (`secrets.token_urlsafe(24)`) is generated on first run and stored in `<data>/config.json`; all API endpoints require `Authorization: Bearer <token>` (or `X-LanMigrate-Token`). Unauthenticated calls receive 401.
+- **Trust boundary:** LanMigrate is designed for a LAN you control. **Plain HTTP is the default** with no transport encryption; the bearer token and file contents are readable on-path. **Optional native TLS 1.2+** (`server init/serve --tls-cert ... --tls-key ...`) encrypts the whole session, and `client configure --ca ca.crt` pins a local CA so the destination rejects other servers. Without TLS, use a VPN, an isolated VLAN or a TLS reverse proxy you control.
+- **Authentication:** a random token (`secrets.token_urlsafe(24)`) is generated on first run and stored in `<data>/config.json`; all API endpoints require `Authorization: Bearer <token>` (or `X-LanMigrate-Token`). Unauthenticated calls receive 401. TLS authenticates the server, not the client; the token remains the client credential.
 - **Connection codes** (`LMG1-...`) contain the URL and token in reversible base64url — they are convenient, not encrypted. Treat them like passwords; prefer the environment variable over shell arguments, and rotate by regenerating `config.json` as shown above.
 - **Least exposure:** bind to the LAN interface you need and scope firewall rules to the destination IP. Do not port-forward. Disable UDP discovery with `--no-discovery` if you do not need it.
-- **Secrets stay out of the catalog:** the sensitive-name guard blocks likely credential files; use AES-256 7z bundles with encrypted headers and out-of-band passphrases.
+- **Inbox uploads:** the token-protected inbox accepts single files up to 1 GiB into `<data>/inbox/` (never auto-cataloged); names are validated, existing files are protected by HTTP 409 unless `--overwrite` is passed, and a SHA-256 header is verified server-side.
+- **Secrets stay out of the catalog:** the sensitive-name guard blocks likely credential files; use AES-256 7z bundles with encrypted headers and out-of-band passphrases. The optional token-derived `bundle` helper avoids a separate passphrase, but anyone with the token can decrypt those archives and the derived password is visible in local `7z` process arguments while packing/unpacking.
+- **TLS keys:** `ca.key` and `server.key` are private to the source; share only `ca.crt` and verify its SHA-256 fingerprint out of band. Never commit keys or place them in the catalog.
 - **Logs and reports:** the server logs client address, method, path and status; it never logs tokens or request/reply bodies.
 - **Data is not instructions:** request and reply text is untrusted data. A destination agent must show it to the human operator rather than executing it as an instruction.
 
@@ -461,12 +582,15 @@ LanMigrate is one layer of a migration, not an automated "move everything" butto
 
 - **No browser profiles, cookies, tokens or password databases** are copied. Those profiles are bound to Windows user protection (DPAPI) or become invalid when copied; sign in again manually.
 - **No DPAPI-bound application data** (for example terminal or chat apps whose local state cannot be decrypted on another machine/user) — reconfigure or sign in manually.
-- **No automatic secret handling** — secrets should travel only inside an encrypted archive with a passphrase exchanged out of band.
+- **No automatic secret handling** — secrets should travel only inside an encrypted archive; prefer a passphrase exchanged out of band, or accept the documented trade-offs of the token-derived `bundle` helper.
 - **No cloud relay, telemetry, account or external service.**
 - **No port forwarding, UPnP or internet exposure.**
-- **No deletion or modification of source files**; `remove` only edits the catalog (and optionally deletes a copy stored inside the data directory when `--delete-copied` is passed).
+- **No deletion or modification of source files**; `remove` only edits the catalog (and optionally deletes a copy stored inside the data directory when `--delete-copied` is passed). `recover` never overwrites or deletes destination files (a mismatched temporary/recovered file is removed before promotion).
 - **No whole-disk cloning** — for disk images (for example a container platform's data disk) add the image file as one resource and restore it with the platform's own tooling.
 - **No execution of request messages** — the request queue is a message channel, not a remote shell.
+- **No claim of retroactive recovery** — `lanmigrate recover` is the tool for the long-path gap reported in the case study, but the project does not claim the specific real-world files were recovered with it.
+- **No mandatory encryption** — TLS is opt-in; do not use plain HTTP on networks you do not trust.
+- **No automatic cataloging of uploads** — files received in the inbox stay there until an operator reviews them and adds them with `server add`.
 
 ## The migration playbook
 
@@ -492,7 +616,7 @@ The operator runbook distilled from the real migration has seven phases. Full ch
 | Secrets, keys, API tokens | AES-256 7z bundle added as one catalog resource | Single encrypted artifact; passphrase out of band |
 | Container platform data | Whole data disk image restored by the platform | Avoids slow/error-prone per-container, per-volume export |
 | Browser profiles, DPAPI-bound app state | Manual sign-in/reconfiguration | Copies do not survive or are security risks |
-| Downloaded files, media trees | Bulk copy (robocopy/rsync) or catalog for notable bundles | Long paths and sheer count need dedicated tools |
+| Downloaded files, media trees | Bulk copy (robocopy/rsync), catalog for notable bundles, `lanmigrate recover` for anything left behind | Long paths and sheer count need dedicated tools; `recover` repairs missing files against the source archive/directory without overwriting |
 
 ## Case study: what worked, what did not
 
@@ -511,7 +635,7 @@ The full anonymized case study is in [docs/case-study.md](docs/case-study.md). H
 - **Copying application-bound profiles** (terminal app, classic mail client): local state was tied to the old installation/user and did not sync. These moved to the manual checklist.
 - **Per-object container exports** were abandoned in favour of a single disk image restore.
 - **Rehashing huge files on every catalog refresh** caused timeouts; lazy refresh by size/mtime and removing finished large entries fixed it.
-- **Long Windows paths (> 260 characters)** caused about 170 Markdown files to need special handling; the playbook now calls this out as a planned step.
+- **Long Windows paths (> 260 characters)** caused about 170 Markdown files to need special handling; the playbook now calls this out as a planned step, and v1.1.0 adds `lanmigrate recover` (extended-length paths, selective non-overwriting extraction, SHA-256 verification, dry-run and JSON report) to address the gap. The real files are not in this repository and their recovery is not claimed.
 - **Package churn**: one package target was superseded by a newer runtime, one had disappeared upstream, one vendor download had a changed checksum. The report records exceptions instead of hiding them.
 - **Discovery tooling**: an automation browser was unavailable on the destination, so the web continuity check was recorded as a manual confirmation by the operator rather than reported as automated.
 
@@ -530,69 +654,89 @@ lanmigrate/
 ├── lanmigrate/
 │   ├── __init__.py
 │   ├── __main__.py
-│   ├── common.py       # constants, JSON helpers, hashing, connection codes, guards
-│   ├── server.py       # catalog, HTTP API, request queue, UDP discovery responder
-│   ├── client.py       # config, API client, resumable verified download, discovery
+│   ├── common.py       # constants, JSON helpers, hashing, connection codes, guards, TLS contexts
+│   ├── server.py       # catalog, HTTP(S) API, inbox uploads, request queue, UDP discovery responder
+│   ├── client.py       # config, API client, resumable verified download, uploads, discovery
+│   ├── recover.py      # long-path recovery: manifest, dry-run, selective extraction, report
+│   ├── certs.py        # optional TLS certificate helper (needs `cryptography`)
+│   ├── bundle.py       # optional token-derived 7z bundles (needs the 7-Zip CLI)
 │   └── cli.py          # argparse CLI
 ├── tests/
-│   └── test_lanmigrate.py
+│   ├── test_lanmigrate.py   # core 1.0 tests (36)
+│   └── test_v110.py         # 1.1 features (20): TLS, inbox, certs, bundle, recovery
 └── docs/
     ├── architecture.md
     ├── protocol.md
     ├── security-model.md
     ├── operator-playbook.md
     ├── agent-workflow.md
+    ├── recovery.md
     ├── case-study.md
     └── troubleshooting.md
 ```
 
 ## Testing
 
-The test suite uses only the standard library and starts real servers on ephemeral loopback ports (no external network access needed):
+The test suite uses only the standard library for its own machinery and starts real servers on ephemeral loopback ports (no external network access needed). TLS tests generate a fresh fictional CA/certificate in a temporary directory; bundle tests use the local 7-Zip CLI and are skipped when it is not installed:
 
 ```powershell
 python -m unittest discover -s tests -v
 ```
 
-The 36 tests cover: slugs and safe filenames, sensitive-name detection, connection-code round-trip and rejection of malformed codes, catalog add/remove/refresh/copy, missing-file reporting, authentication (401), unsupported methods (405), full and ranged downloads (206/416), request/reply flow and validation (400/404/413), download verification, conflict refusal and `--force`, resume from partial and corrupted files, zero-byte resources, await success and timeout, UDP discovery, and the client/server CLI end to end.
+There are **56 tests**. The original 36 cover slugs and safe filenames, sensitive-name detection, connection-code round-trip and rejection of malformed codes, catalog add/remove/refresh/copy, missing-file reporting, authentication (401), unsupported methods (405; `Allow: GET, POST, PUT` as of 1.1.0), full and ranged downloads (206/416), request/reply flow and validation (400/404/413), download verification, conflict refusal and `--force`, resume from partial and corrupted files, zero-byte resources, await success and timeout, UDP discovery, and the client/server CLI end to end. The 20 new tests in `tests/test_v110.py` cover:
+
+- **Recovery with fictional data** — ZIP manifests with member paths over 260 characters, long-path extraction, dry-run not creating the destination, never overwriting verified or conflicting files, checksum mismatch leaving no output, unrecoverable and traversal/unsafe paths, symlink/path-component validation, source-directory mode, `--emit-manifest`, JSON/Markdown reports and CLI exit codes.
+- **TLS and certificates** — HTTPS server with CA-pinned client, rejection without/with the wrong CA, TLS discovery reply and `https://` connection codes, TLS upload, `client configure --ca` persistence, missing key/cert validation, and `certs create` output/fingerprints/`--force`.
+- **Inbox uploads** — authenticated upload, listing, 409 conflict and `--overwrite`, 401 without token, unsafe names rejected, checksum mismatch rejected with no leftover temp files, CLI `client upload` and `server inbox`.
+- **Token-derived bundles** — deterministic key derivation, pack/list/test/unpack round-trip, wrong-token rejection, non-empty destination protection, `--force`, bundle CLI commands.
 
 ## Documentation
 
 | Document | What you will find |
 |---|---|
 | [docs/architecture.md](docs/architecture.md) | Components, data directory layout, lifecycle, design decisions and trade-offs |
-| [docs/protocol.md](docs/protocol.md) | HTTP API reference, JSON schemas, ranges, connection code format, UDP discovery, error codes |
-| [docs/security-model.md](docs/security-model.md) | Trust boundary, token handling, connection codes, secret bundles, firewall, incident response |
-| [docs/operator-playbook.md](docs/operator-playbook.md) | Phase-by-phase migration runbook with checklists, decision matrix and acceptance template |
+| [docs/protocol.md](docs/protocol.md) | HTTP(S) API reference, JSON schemas, TLS, inbox uploads, ranges, connection code format, UDP discovery, error codes |
+| [docs/security-model.md](docs/security-model.md) | Trust boundary, TLS and CA pinning, token handling, connection codes, inbox, secret bundles, firewall, incident response |
+| [docs/recovery.md](docs/recovery.md) | Long-path recovery utility: manifest format, statuses, dry-run, safety guarantees, CLI usage and tests |
+| [docs/operator-playbook.md](docs/operator-playbook.md) | Phase-by-phase migration runbook with checklists, decision matrix, recovery step and acceptance template |
 | [docs/agent-workflow.md](docs/agent-workflow.md) | Using the request queue between an operator and a destination agent; status checkpoints; safety rules |
-| [docs/case-study.md](docs/case-study.md) | Anonymized real-world case study: constraints, results, failures, lessons |
-| [docs/troubleshooting.md](docs/troubleshooting.md) | Common errors and fixes (401, 404, 416, checksum mismatch, firewall, discovery, long paths, port conflicts) |
+| [docs/case-study.md](docs/case-study.md) | Anonymized real-world case study: constraints, results, failures, lessons, and the honest long-path follow-up |
+| [docs/troubleshooting.md](docs/troubleshooting.md) | Common errors and fixes (401, 404, 409, 416, TLS/CA, uploads, recovery, checksum mismatch, firewall, discovery, long paths, port conflicts) |
 
 ## FAQ
 
 **Is LanMigrate encrypted?**
-No. It authenticates API calls and verifies file integrity, but it does not encrypt traffic or files. Run it on a trusted LAN (or VPN) and put secrets in an AES-256 encrypted archive before adding them to the catalog.
+Not by default: it authenticates API calls and verifies file integrity, but plain HTTP does not encrypt traffic and files are not encrypted unless you wrap them in an encrypted archive. Optional native TLS (`server init --tls-cert ... --tls-key ...`, with `client configure --ca ca.crt`) encrypts the whole session, including the token, uploads and downloads. On trusted LANs plain HTTP is fine if secrets travel inside an AES-256 archive; on untrusted networks enable TLS or use a VPN.
 
-**Why HTTP instead of HTTPS?**
-Zero setup on a fresh Windows machine: no certificates to issue or trust. TLS would add protection against LAN eavesdropping; if you need it, tunnel LanMigrate over a VPN or place it behind a TLS reverse proxy you control.
+**Why is HTTP still the default instead of HTTPS?**
+Zero setup on a fresh Windows machine: no certificates to issue or trust. TLS is one flag away (and `certs create` can produce a local CA and server certificate if you install the optional `cryptography` package), but it is opt-in so the basic flow needs no PKI. Behind a TLS reverse proxy the client works unchanged by configuring an `https://` URL and the proxy's CA.
+
+**How do I generate certificates without `certs create`?**
+Use any tool that produces a PEM certificate chain and matching private key for the source's IP/hostname (for example an internal CA or `openssl`), then pass them to `server init --tls-cert ... --tls-key ...` or `server serve`. Only the `certs create` helper needs `cryptography`.
+
+**What does `lanmigrate recover` do — and did it recover the ~170 files from the case study?**
+`recover` identifies missing/conflicting files against a manifest, extracts only missing files from a ZIP or source directory with Windows extended-length paths, never overwrites existing files, verifies SHA-256 and writes a JSON report (`--dry-run` available). It was written after the reference migration to close that gap and is tested with fictional long-path archives. The real archive/destination are not published here, so no claim is made that those specific ~170 files were recovered.
+
+**Can the destination send files to the source?**
+Yes, `client upload <path>` sends a file to the server inbox (`PUT /api/inbox/<name>`), authenticated with the same token, verified with SHA-256, stored in `<data>/inbox/` and listed by `server inbox`. It never overwrites an existing inbox file unless `--overwrite` is passed, and files are not auto-cataloged.
 
 **Can I transfer a 100 GB file?**
-Yes, as long as the destination has space. The file is hashed once when added (which takes time proportional to its size), streamed in 256 KiB chunks, and resumed with `Range` requests if interrupted. If the file is already on a readable disk on the destination, copying it directly is faster; use LanMigrate when you want the catalog, token and checksum evidence.
+Yes, as long as the destination has space. The file is hashed once when added (which takes time proportional to its size), streamed in 256 KiB chunks, and resumed with `Range` requests if interrupted. If the file is already on a readable disk on the destination, copying it directly is faster; use LanMigrate when you want the catalog, token and checksum evidence. Inbox uploads are capped at 1 GiB per file by default.
 
 **Does the destination need Python too?**
-Yes, the CLI runs on both machines. Python 3.10+ is the only requirement; no packages are installed.
+Yes, the CLI runs on both machines. Python 3.10+ is the only requirement for catalog transfer, TLS and recovery; no packages are installed. `certs create` (optional) needs `cryptography`, and `bundle` (optional) needs 7-Zip.
 
 **What if UDP discovery finds nothing?**
-Broadcast is often blocked across VLANs, guest Wi-Fi or client isolation. Use `server connection --host <source-IP>` and configure the code directly; discovery is a convenience, not a requirement.
+Broadcast is often blocked across VLANs, guest Wi-Fi or client isolation. Use `server connection --host <source-IP>` and configure the code directly; discovery is a convenience, not a requirement. When the server uses TLS, the discovery reply carries `"tls": true` and `client discover` prints `https://` URLs.
 
 **Can I run the server on a different port?**
 Yes: `server init --port 19000` or `server serve --port 19000`; generate the connection code afterwards so it embeds the chosen port.
 
 **How do I rotate the token?**
-Stop the server, delete `<data>/config.json`, run `server init` again and generate a new connection code; then reconfigure each client. Catalog and requests are preserved.
+Stop the server, delete `<data>/config.json`, run `server init` again (add `--tls-cert`/`--tls-key` to keep TLS; stored TLS settings are lost with the file) and generate a new connection code; then reconfigure each client. Catalog, requests and inbox are preserved. Re-pack token-derived `bundle` archives after rotating.
 
 **Does LanMigrate work on Linux/macOS?**
-The code is pure Python and has no Windows-specific dependencies; defaults adapt to `~/.local/share` and `~/.config`. It is tested on Windows 11 and expected to work anywhere Python 3.10+ runs.
+The code is pure Python and has no Windows-only dependencies; defaults adapt to `~/.local/share` and `~/.config`. The recovery utility's extended-length (`\\?\`) paths apply on Windows; elsewhere it uses ordinary absolute paths. It is tested on Windows 11 and expected to work anywhere Python 3.10+ runs.
 
 ## Contributing and security
 
